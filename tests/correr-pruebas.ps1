@@ -305,6 +305,7 @@ function Afirmar-IgualSinRed($envio, [string]$transform, [string]$claveEsperada,
     $esperados = foreach ($e in $sinRed.Encabezados) { "$($e[0]): $($e[1])" }
     Igual ($esperados -join ' | ') ($normalizados -join ' | ') "encabezados de [$transform]"
     Igual $sinRed.Cuerpo $envio.cuerpo "cuerpo de [$transform]"
+    Igual 0 $envio.redirecciones "redirecciones activas en el transporte de [$transform]"
 }
 
 function Respuesta-Anthropic([string]$texto = 'RESULTADO DE PRUEBA', [string]$stop = 'end_turn') {
@@ -539,11 +540,59 @@ try {
         foreach ($n in $r.Keys) { Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar" }
     }
 
+    Prueba 'respuestas de OpenAI: solo final_answer o sin fase es la respuesta final, y una parte output_text sin texto no pega nada' {
+        $sinTexto = @{ type = 'message'; role = 'assistant'; content = @(@{ type = 'output_text'; text = 'parcial' }, @{ type = 'output_text' }) }
+        $casos = @(
+            @{ nombre = 'fase desconocida y final'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(
+                (Mensaje @('Borrador. ') 'otra_fase'), (Mensaje @('Texto final') 'final_answer')) } },
+            @{ nombre = 'solo fase desconocida'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(Mensaje @('Borrador') 'otra_fase') } },
+            @{ nombre = 'parte sin texto'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @($sinTexto) } }
+        )
+        $r = Correr-Respuestas $casos
+        Igual 'Texto final' $r['fase desconocida y final'].texto 'mensaje de fase desconocida antes de la respuesta final'
+        foreach ($n in 'solo fase desconocida', 'parte sin texto') {
+            Afirmar ($null -eq $r[$n].texto) "la respuesta '$n' produjo texto para pegar: [$($r[$n].texto)]"
+            Afirmar ($r[$n].error) "la respuesta '$n' no dio un motivo"
+        }
+        Afirmar ($r['parte sin texto'].error -match 'output_text') "motivo de la parte sin texto: $($r['parte sin texto'].error)"
+    }
+
+    # La respuesta de una clave rechazada puede citar parte de la clave: el aviso de 401 y 403 no muestra el mensaje del
+    # proveedor. El mensaje de prueba lleva un texto que no puede aparecer en el aviso.
+    Prueba 'respuestas: 401 y 403 avisan su motivo sin el mensaje del proveedor' {
+        $citado = 'clave-citada-' + (Aleatorio)
+        $casos = foreach ($estado in 401, 403) {
+            @{ nombre = "Anthropic $estado"; cfg = $cfgAnthropic; estado = $estado; cuerpo = @{ type = 'error'; error = @{ type = 'authentication_error'; message = "invalid x-api-key $citado" } } }
+            @{ nombre = "OpenAI $estado"; cfg = $cfgOpenAI; estado = $estado; cuerpo = @{ error = @{ type = 'invalid_request_error'; code = 'invalid_api_key'; message = "Incorrect API key provided: $citado" } } }
+        }
+        $r = Correr-Respuestas @($casos)
+        foreach ($n in $r.Keys) {
+            Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar"
+            Afirmar ($r[$n].error -match ($n -split ' ')[1]) "el aviso de $n no nombra el estado: $($r[$n].error)"
+            Afirmar (-not $r[$n].error.Contains($citado)) "el aviso de $n muestra el mensaje del proveedor"
+        }
+    }
+
+    Prueba 'respuestas: el transporte no sigue redirecciones y un 3xx avisa su motivo sin pegar' {
+        $casos = foreach ($estado in 301, 302, 307, 308) {
+            @{ nombre = "Anthropic $estado"; cfg = $cfgAnthropic; estado = $estado; cuerpo = @{} }
+            @{ nombre = "OpenAI $estado"; cfg = $cfgOpenAI; estado = $estado; cuerpo = @{} }
+        }
+        $r = Correr-Respuestas @($casos)
+        foreach ($n in $r.Keys) {
+            Igual 0 $r[$n].redirecciones "redirecciones activas en el transporte con $n"
+            Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar"
+            Afirmar ($r[$n].error -match ($n -split ' ')[1] -and $r[$n].error -match 'redirecci') "aviso de $n`: $($r[$n].error)"
+        }
+    }
+
     # --- tests\probar.ps1 ----------------------------------------------------------------------------------------
 
     # Sustituto de Invoke-RestMethod, definido en el ámbito que llama a probar.ps1: guarda el pedido (con la clave
-    # cambiada por su SHA256) y devuelve una respuesta del proveedor de la URL para que el script termine.
+    # cambiada por su SHA256) y devuelve una respuesta del proveedor de la URL para que el script termine, o el JSON de
+    # $respuestaDePrueba.Json si una prueba lo puso.
     $capturasDePrueba = New-Object System.Collections.Generic.List[object]
+    $respuestaDePrueba = @{ Json = $null }
     function Invoke-RestMethod {
         param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec)
         $encabezados = @{}
@@ -557,7 +606,9 @@ try {
         }
         $capturasDePrueba.Add([pscustomobject]@{ Uri = $Uri; Encabezados = $encabezados; ContentType = $ContentType
             Cuerpo = [Text.Encoding]::UTF8.GetString($Body) })
-        if ($Uri -like 'https://api.openai.com/*') {
+        if ($respuestaDePrueba.Json) {
+            $respuestaDePrueba.Json | ConvertFrom-Json
+        } elseif ($Uri -like 'https://api.openai.com/*') {
             [pscustomobject]@{ status = 'completed'; output = @([pscustomobject]@{ type = 'message'; content = @([pscustomobject]@{ type = 'output_text'; text = 'salida de prueba' }) })
                 usage = [pscustomobject]@{ input_tokens = 10; output_tokens = 5; input_tokens_details = [pscustomobject]@{ cached_tokens = 0 } } }
         } else {
@@ -645,6 +696,29 @@ try {
         } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
+    Prueba 'probar.ps1: con OpenAI guarda solo el texto de la respuesta final y nada si una parte output_text no tiene texto' {
+        $uso = '"usage":{"input_tokens":10,"output_tokens":5,"input_tokens_details":{"cached_tokens":0}}'
+        $casos = @(
+            @{ Que = 'fase desconocida y final'; Esperado = 'Texto final'
+                Json = '{"status":"completed","output":[{"type":"message","phase":"otra_fase","content":[{"type":"output_text","text":"Borrador. "}]},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Texto final"}]}],' + $uso + '}' },
+            @{ Que = 'parte sin texto'; Esperado = ''
+                Json = '{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"parcial"},{"type":"output_text"}]}],' + $uso + '}' }
+        )
+        $salida = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.txt'
+        try {
+            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"; $script:creoLocal = $true
+            Poner-Clave $claveO
+            foreach ($c in $casos) {
+                $respuestaDePrueba.Json = $c.Json
+                $capturasDePrueba.Clear()
+                Remove-Item $salida -ErrorAction SilentlyContinue
+                & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+                Igual 1 $capturasDePrueba.Count "envíos con $($c.Que)"
+                Igual $c.Esperado ([IO.File]::ReadAllText($salida)) "salida guardada con $($c.Que)"
+            }
+        } finally { $respuestaDePrueba.Json = $null; Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
     # Con -ArchivoClave el archivo lleva solo el comienzo que define a cada proveedor (sk-ant-, sk-) o un texto sin
     # forma de clave: alcanza para la regla y no se guarda en disco nada parecido a una clave.
     Prueba 'probar.ps1: guarda de proveedor, sin envíos con la clave del registro ni con -ArchivoClave' {
@@ -652,7 +726,9 @@ try {
         $casosGuarda = @(
             @{ Que = 'clave de Anthropic con provider=openai'; Provider = 'openai'; Registro = $claveA; Archivo = 'sk-ant-' },
             @{ Que = 'clave de OpenAI con provider=anthropic'; Provider = 'anthropic'; Registro = $claveO; Archivo = 'sk-' },
-            @{ Que = 'clave de forma desconocida'; Provider = 'anthropic'; Registro = (Nuevo-Centinela 'desconocida'); Archivo = 'sin-forma-de-clave' }
+            @{ Que = 'clave de forma desconocida'; Provider = 'anthropic'; Registro = (Nuevo-Centinela 'desconocida'); Archivo = 'sin-forma-de-clave' },
+            @{ Que = 'clave de Anthropic, un espacio y una de OpenAI'; Provider = 'anthropic'; Registro = "$claveA $claveO"; Archivo = 'sk-ant-x sk-x' },
+            @{ Que = 'clave de OpenAI, un salto de línea y una de Anthropic'; Provider = 'openai'; Registro = "$claveO`n$claveA"; Archivo = "sk-x`nsk-ant-x" }
         )
         try {
             foreach ($c in $casosGuarda) {
@@ -877,7 +953,10 @@ try {
             Poner-Respuesta 200 (Respuesta-OpenAI)
             $casos = @(@('clave de Anthropic con provider=openai', $claveA, '^!e', $true), @('clave de OpenAI con provider=anthropic', $claveO, '^+!{F9}', $true),
                 @('clave de forma desconocida con provider=openai', (Nuevo-Centinela 'desconocida'), '^!e', $false),
-                @('clave de forma desconocida con provider=anthropic', (Nuevo-Centinela 'desconocida'), '^+!{F9}', $false))
+                @('clave de forma desconocida con provider=anthropic', (Nuevo-Centinela 'desconocida'), '^+!{F9}', $false),
+                @('clave de Anthropic, un espacio y una de OpenAI con provider=anthropic', "$claveA $claveO", '^+!{F9}', $false),
+                @('clave de OpenAI, un espacio y una de Anthropic con provider=openai', "$claveO $claveA", '^!e', $false),
+                @('clave de Anthropic y un salto de línea al final con provider=anthropic', "$claveA`n", '^+!{F9}', $false))
             foreach ($c in $casos) {
                 Poner-Clave $c[1]
                 $res = Disparar $p $c[2] 'atajo' 1500

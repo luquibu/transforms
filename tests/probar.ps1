@@ -68,7 +68,9 @@ function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
 
 # Regla del comienzo de la clave, la misma que ProveedorDeClave de lib\proveedores.ahk: sk-ant- es de Anthropic; si no,
 # sk- es de OpenAI, salvo sk-or-, que es de OpenRouter. Devuelve el valor de provider, o $null si no es de ninguno.
+# Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos.
 function Proveedor-DeClave([string]$c) {
+    if ($c -cnotmatch '^[A-Za-z0-9_-]+\z') { return $null }
     if ($c.StartsWith('sk-ant-', [StringComparison]::Ordinal)) { return 'anthropic' }
     if ($c.StartsWith('sk-', [StringComparison]::Ordinal) -and -not $c.StartsWith('sk-or-', [StringComparison]::Ordinal)) { return 'openai' }
     $null
@@ -125,13 +127,21 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
             }
         }
         'openai' {
-            # Partes de los items message que no son comentario intermedio (phase "commentary").
-            $partes = @(foreach ($item in @($r.output)) { if ($item.type -eq 'message' -and $item.phase -ne 'commentary') { $item.content } })
+            # Partes de los items message de la respuesta final: phase final_answer o sin phase (falta, null o vacía).
+            # Una parte output_text sin texto (falta, null, vacía o no es un string) deja la respuesta mal formada: no
+            # se guarda texto.
+            $partes = @(foreach ($item in @($r.output)) {
+                    $fase = $item.phase
+                    if ($item.type -eq 'message' -and ($null -eq $fase -or ($fase -is [string] -and ($fase -eq '' -or $fase -ceq 'final_answer')))) { $item.content }
+                })
+            $textos = @($partes | Where-Object type -eq 'output_text')
+            $malFormada = @($textos | Where-Object { -not ($_.text -is [string] -and $_.text -ne '') }).Count
             $stop = $r.status
             if ($r.status -eq 'incomplete') { $stop = "incomplete ($($r.incomplete_details.reason))" }
             if (@($partes | Where-Object type -eq 'refusal').Count) { $stop = "$stop, refusal" }
+            if ($malFormada) { $stop = "$stop, output_text sin texto" }
             [pscustomobject]@{
-                Texto     = (($partes | Where-Object type -eq 'output_text').text -join '')
+                Texto     = $(if ($malFormada) { '' } else { $textos.text -join '' })
                 Stop      = $stop
                 CacheLee  = $r.usage.input_tokens_details.cached_tokens
                 CacheGrab = $null
@@ -147,7 +157,7 @@ function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
     $cuerpo = $pedido.Cuerpo | ConvertTo-Json -Depth 10
     # Inmediatamente antes de enviar: la clave, venga del registro o de -ArchivoClave, tiene que ser del proveedor configurado.
     $deClave = Proveedor-DeClave $clave
-    if (-not $deClave) { throw 'La clave no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-); no se envió nada.' }
+    if (-not $deClave) { throw 'La clave no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-), o el valor tiene más que una clave; no se envió nada.' }
     if ($deClave -ne $cfg.provider) {
         throw "La clave es de $($nombresProveedor[$deClave]) y la configuración dice provider=$($cfg.provider) ($($nombresProveedor[$cfg.provider])); no se envió nada."
     }

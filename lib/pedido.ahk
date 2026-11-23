@@ -31,7 +31,7 @@ Pedir(cfg, clave, texto) {
     ; provider no la mande al servidor de otro.
     deClave := ProveedorDeClave(clave)
     if !IsObject(deClave)
-        throw Error("La clave de TRANSFORMS_API_KEY no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-); no se envió nada.")
+        throw Error("La clave de TRANSFORMS_API_KEY no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-), o el valor tiene más que una clave; no se envió nada.")
     if deClave != proveedor
         throw Error("La clave de TRANSFORMS_API_KEY es de " deClave.Nombre " y la configuración dice provider=" cfg["provider"]
             " (" proveedor.Nombre "); no se envió nada. Volvé a correr la guía de transforms con la clave del proveedor que querés usar.")
@@ -42,6 +42,9 @@ Pedir(cfg, clave, texto) {
             Http := Transporte.Crear()
         Http.SetTimeouts(timeoutMs, timeoutMs, timeoutMs, timeoutMs)
         Http.Open("POST", pedido.url, true)
+        ; Sin redirecciones: WinHttp reenviaría los encabezados, con la clave, a otro host que la guarda de proveedor no
+        ; revisó. Un 3xx vuelve como falla con su motivo. 6 es WinHttpRequestOption_EnableRedirects.
+        Http.Option[6] := false
         for encabezado in pedido.encabezados
             Http.SetRequestHeader(encabezado[1], encabezado[2])
         Http.Send(Utf8Bytes(Json.Dump(pedido.cuerpo)))
@@ -112,6 +115,7 @@ MotivoHttp(estado) {
         case estado = 400: return "La API rechazó el pedido (400)"
         case estado = 401: return "Clave de API inválida (401)"
         case estado = 403: return "La clave no tiene permiso (403)"
+        case estado >= 300 && estado < 400: return "La API respondió con una redirección (" estado "), que no se sigue"
         case estado = 429: return "Límite de uso alcanzado (429); probá en un rato"
         case estado = 529: return "La API está sobrecargada (529); probá en un rato"
         case estado >= 500: return "Error de la API (" estado ")"

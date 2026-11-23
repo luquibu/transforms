@@ -7,7 +7,12 @@
 ; Regla del comienzo de la clave, la misma que aplica la guía de Agentic Manager: sk-ant- es de Anthropic; si no, sk- es
 ; de OpenAI, salvo sk-or-, que es de OpenRouter. Devuelve la clase del proveedor, o "" si la clave no es de ninguno.
 ; Ninguno de los dos documenta con qué empiezan sus claves: es la convención observada.
+; Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos: un
+; valor con cualquier otro carácter (dos claves separadas por un espacio, un salto de línea) no es de ningún proveedor y
+; no se envía, porque viajaría entero en el encabezado.
 ProveedorDeClave(clave) {
+    if !RegExMatch(clave, "^[A-Za-z0-9_-]+\z")
+        return ""
     if SubStr(clave, 1, 7) == "sk-ant-"
         return Anthropic
     if SubStr(clave, 1, 3) == "sk-" && SubStr(clave, 1, 6) !== "sk-or-"
@@ -45,7 +50,7 @@ class Anthropic {
     static Texto(estado, respuesta) {
         if estado != 200 {
             fallaApi := respuesta.Get("error", "")
-            detalle := fallaApi is Map ? fallaApi.Get("message", "") : ""
+            detalle := fallaApi is Map && !ClaveRechazada(estado) ? fallaApi.Get("message", "") : ""
             throw Error(MotivoHttp(estado) (detalle != "" ? ": " detalle : ""))
         }
         switch respuesta.Get("stop_reason", "") {
@@ -72,8 +77,8 @@ class OpenAI {
     static TipoSinCredito := "insufficient_quota"
     static CodigosSinCredito := ["credit_balance_exhausted", "project_spend_limit_exceeded",
         "organization_spend_limit_exceeded", "organization_usage_limit_exceeded"]
-    ; Fase de los mensajes de comentario intermedio, que no son la respuesta final (inferido del esquema).
-    static FaseComentario := "commentary"
+    ; Fase de los mensajes de la respuesta final; un mensaje sin fase también lo es (229.md, inferido del esquema).
+    static FaseFinal := "final_answer"
 
     ; max_output_tokens incluye el razonamiento. store: false evita que OpenAI guarde la respuesta (por defecto, 30 días).
     ; thinking y fallbacks no se usan.
@@ -90,7 +95,9 @@ class OpenAI {
     }
 
     ; Solo se pega una respuesta con status "completed". El texto es la concatenación de las partes output_text de los
-    ; items message que no son comentario; no siempre está en output[0].content[0]. Una parte refusal es un rechazo.
+    ; items message de la respuesta final, con phase final_answer o sin phase; no siempre está en output[0].content[0].
+    ; Un mensaje con otra fase (el comentario intermedio, commentary, o una desconocida) no cuenta. Una parte refusal es
+    ; un rechazo, y una parte output_text sin texto (falta, null, vacío o no es un string) deja la respuesta mal formada.
     static Texto(estado, respuesta) {
         fallaApi := respuesta.Get("error", "")
         if !(fallaApi is Map)
@@ -101,6 +108,8 @@ class OpenAI {
                 throw Error("OpenAI: la clave no tiene crédito o llegó a su límite de gasto (429). Cargalo o subí el límite en platform.openai.com.")
             if estado = 429
                 throw Error("OpenAI pide esperar un momento: límite de pedidos por minuto (429); probá en un rato.")
+            if ClaveRechazada(estado)
+                detalle := ""
             throw Error("OpenAI: " MotivoHttp(estado) (detalle != "" ? ": " detalle : ""))
         }
         status := respuesta.Get("status", "")
@@ -113,19 +122,33 @@ class OpenAI {
             throw Error("OpenAI no completó la respuesta (status " status (detalle != "" ? ": " detalle : "") "); el texto quedó como estaba.")
         resultado := ""
         rechazo := false
+        malFormada := false
         for item in respuesta.Get("output", [])
-            if item is Map && item.Get("type", "") = "message" && item.Get("phase", "") != this.FaseComentario
+            if item is Map && item.Get("type", "") = "message" && this.EsFinal(item)
                 for parte in item.Get("content", [])
                     if parte is Map
                         switch parte.Get("type", "") {
-                            case "output_text": resultado .= parte.Get("text", "")
+                            case "output_text":
+                                texto := parte.Get("text", "")
+                                if texto is String && texto != ""
+                                    resultado .= texto
+                                else
+                                    malFormada := true
                             case "refusal": rechazo := true
                         }
         if rechazo
             throw Error("OpenAI no procesó el texto (refusal); quedó como estaba.")
+        if malFormada
+            throw Error("La respuesta de OpenAI llegó mal formada (una parte output_text sin texto); el texto quedó como estaba.")
         if Trim(resultado, " `t`r`n") = ""
             throw Error("La respuesta llegó vacía; el texto quedó como estaba.")
         return resultado
+    }
+
+    ; Json.Load lee un phase null como "": cuenta como sin fase.
+    static EsFinal(item) {
+        fase := item.Get("phase", "")
+        return fase == "" || fase == this.FaseFinal
     }
 
     static SinCredito(fallaApi) {
@@ -137,3 +160,7 @@ class OpenAI {
         return false
     }
 }
+
+; Con una clave rechazada (401) o sin permiso (403) el aviso no lleva el mensaje del proveedor, que puede citar parte de
+; la clave: queda solo el motivo de MotivoHttp.
+ClaveRechazada(estado) => estado = 401 || estado = 403
