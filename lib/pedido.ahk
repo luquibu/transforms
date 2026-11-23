@@ -10,15 +10,21 @@ class Transporte {
     static Crear() => ComObject("WinHttp.WinHttpRequest.5.1")
 }
 
-; Devuelve {url, encabezados, cuerpo} del pedido que corresponde a cfg; encabezados es una lista de pares [nombre, valor].
-; Lanza un Error, sin armar nada, si la configuración tiene un valor que el pedido no admite.
-ArmarPedido(cfg, clave, texto) => ProveedorConfigurado(cfg).Pedido(cfg, clave, texto)
+; Devuelve {url, encabezados, cuerpo, proveedor} del pedido que corresponde a cfg; encabezados es una lista de pares
+; [nombre, valor] y proveedor es la clase de proveedores.ahk que lo armó. Es el armado del atajo (Pedir) y de
+; tests\pedido-sin-red.ahk. Lanza un Error, sin armar nada, si la configuración tiene un valor que el pedido no admite.
+ArmarPedido(cfg, clave, texto) {
+    proveedor := ProveedorConfigurado(cfg)
+    pedido := proveedor.Pedido(cfg, clave, texto)
+    pedido.proveedor := proveedor
+    return pedido
+}
 
 ; Devuelve el texto de la respuesta o lanza un Error cuyo mensaje se muestra tal cual al usuario.
 Pedir(cfg, clave, texto) {
     global Http
-    proveedor := ProveedorConfigurado(cfg)
-    pedido := proveedor.Pedido(cfg, clave, texto)
+    pedido := ArmarPedido(cfg, clave, texto)
+    proveedor := pedido.proveedor
     timeoutMs := Integer(cfg["timeout_s"]) * 1000
 
     ; Inmediatamente antes de enviar: la clave tiene que ser del proveedor configurado, para que una edición a mano de

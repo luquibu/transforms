@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Corre los casos de tests\casos contra la API del proveedor configurado (Anthropic u OpenAI) con la misma configuración que transforms.ahk
 (config.ini fusionado con config.local.ini) y guarda cada salida en tests\salidas\<prompt>\ para revisarla.
@@ -33,12 +33,16 @@ $clave = if ($ArchivoClave) { (Get-Content $ArchivoClave -Raw).Trim() } else {
 }
 if (-not $clave) { throw 'Falta la clave: guardá TRANSFORMS_API_KEY o pasá -ArchivoClave.' }
 
+# Tablas con comparación ordinal, como los Map de LeerIni (lib\configuracion.ahk): Model= o [General] no son model ni
+# [general]. Un @{} ignoraría mayúsculas y fusionaría distinto que transforms.
+function Nueva-Tabla() { New-Object Collections.Hashtable ([StringComparer]::Ordinal) }
+
 function Leer-Ini([string]$ruta) {
-    $ini = @{}; $seccion = $null
+    $ini = Nueva-Tabla; $seccion = $null
     foreach ($linea in Get-Content $ruta -Encoding utf8) {
         $l = $linea.Trim()
         if (-not $l -or $l.StartsWith(';')) { continue }
-        if ($l -match '^\[(.+)\]$') { $seccion = $Matches[1]; $ini[$seccion] = @{}; continue }
+        if ($l -match '^\[(.+)\]$') { $seccion = $Matches[1]; $ini[$seccion] = Nueva-Tabla; continue }
         if ($seccion -and $l -match '^([^=]+)=(.*)$') { $ini[$seccion][$Matches[1].Trim()] = $Matches[2].Trim() }
     }
     $ini
@@ -50,7 +54,7 @@ $rutaLocal = Join-Path $raiz 'config.local.ini'
 if (Test-Path $rutaLocal) {
     $local = Leer-Ini $rutaLocal
     foreach ($s in $local.Keys) {
-        if (-not $ini.ContainsKey($s)) { $ini[$s] = @{} }
+        if (-not $ini.ContainsKey($s)) { $ini[$s] = Nueva-Tabla }
         foreach ($k in $local[$s].Keys) { $ini[$s][$k] = $local[$s][$k] }
     }
 }

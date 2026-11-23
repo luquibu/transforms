@@ -1,6 +1,6 @@
-<#
+﻿<#
 .SYNOPSIS
-Corre todas las pruebas del repositorio sin red y sin pedidos a ningun proveedor. Sale 0 si pasan todas y 1 si alguna falla.
+Corre todas las pruebas del repositorio sin red y sin pedidos a ningún proveedor. Sale 0 si pasan todas y 1 si alguna falla.
 
 .DESCRIPTION
 Grupos: la entrada sin red (tests\pedido-sin-red.ahk) sobre configuraciones de prueba; la lectura de respuestas con el
@@ -8,13 +8,13 @@ transporte sustituido (tests\respuestas.ahk); el pedido de tests\probar.ps1 con 
 recorrido del atajo con transforms.ahk entero (tests\atajo\envoltorio.ahk), comparado con el commit 11646f1; y la
 entrada sin red con una instancia de transforms.ahk corriendo.
 
-Requisitos: AutoHotkey v2 instalado; la sesion de escritorio de la cuenta, porque las pruebas del atajo crean una
-ventana, le dan el foco, usan el portapapeles y mandan teclas; ninguna instancia de transforms corriendo; ningun
+Requisitos: AutoHotkey v2 instalado; la sesión de escritorio de la cuenta, porque las pruebas del atajo crean una
+ventana, le dan el foco, usan el portapapeles y mandan teclas; ninguna instancia de transforms corriendo; ningún
 config.local.ini en este checkout (las pruebas escriben uno y lo borran); el commit 11646f1 en la historia de git.
 
 Las claves son centinelas que se generan en cada corrida y nunca se imprimen ni se guardan en archivos: se comparan por
-SHA256. Las pruebas escriben un centinela en TRANSFORMS_API_KEY de HKCU\Environment y al terminar, tambien si una
-falla, dejan ese valor como estaba (o lo borran si no existia). Mientras corren no hay que usar el teclado ni el mouse.
+SHA256. Las pruebas escriben un centinela en TRANSFORMS_API_KEY de HKCU\Environment y al terminar, también si una
+falla, dejan ese valor como estaba (o lo borran si no existía). Mientras corren no hay que usar el teclado ni el mouse.
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\correr-pruebas.ps1
@@ -37,14 +37,14 @@ function Prueba([string]$nombre, [scriptblock]$cuerpo) {
         $script:resultados.Add([pscustomobject]@{ Nombre = $nombre; Paso = $false; Detalle = $_.Exception.Message })
         Write-Host "FALLA $nombre" -ForegroundColor Red
         Write-Host "      $($_.Exception.Message)" -ForegroundColor Red
-        if ($script:ultimoAtajo) { Write-Host "      ultimo atajo: texto [$($script:ultimoAtajo.textoFinal)], avisos [$($script:ultimoAtajo.avisos -join ' / ')]" -ForegroundColor Red }
+        if ($script:ultimoAtajo) { Write-Host "      último atajo: texto [$($script:ultimoAtajo.textoFinal)], avisos [$($script:ultimoAtajo.avisos -join ' / ')]" -ForegroundColor Red }
     }
 }
 
 function Afirmar($condicion, [string]$mensaje) { if (-not $condicion) { throw $mensaje } }
 
 function Igual($esperado, $obtenido, [string]$que) {
-    if ("$esperado" -cne "$obtenido") { throw "$que`: se esperaba [$esperado] y llego [$obtenido]" }
+    if ("$esperado" -cne "$obtenido") { throw "$que`: se esperaba [$esperado] y llegó [$obtenido]" }
 }
 
 function Aleatorio() {
@@ -149,13 +149,13 @@ function Info-Proceso([string[]]$argumentos, [hashtable]$entorno, [bool]$redirig
     $psi
 }
 
-# Corre un script de AutoHotkey que termina solo y devuelve su codigo de salida, su salida y sus errores.
+# Corre un script de AutoHotkey que termina solo y devuelve su código de salida, su salida y sus errores.
 function Correr-Ahk([string[]]$argumentos, [int]$plazoMs = 30000) {
     $p = [Diagnostics.Process]::Start((Info-Proceso $argumentos $null $true))
     $script:procesos.Add($p)
     $salida = $p.StandardOutput.ReadToEndAsync()
     $errores = $p.StandardError.ReadToEndAsync()
-    if (-not $p.WaitForExit($plazoMs)) { $p.Kill(); throw "AutoHotkey no termino en $plazoMs ms: $($argumentos -join ' ')" }
+    if (-not $p.WaitForExit($plazoMs)) { $p.Kill(); throw "AutoHotkey no terminó en $plazoMs ms: $($argumentos -join ' ')" }
     $p.WaitForExit()
     [pscustomobject]@{ Codigo = $p.ExitCode; Salida = $salida.Result; Errores = $errores.Result }
 }
@@ -211,8 +211,8 @@ function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
     $script:procesos.Add($p)
     $limite = (Get-Date).AddSeconds(15)
     while (-not (Test-Path (Join-Path $prueba 'listo'))) {
-        if ($p.HasExited) { throw "El script de transforms termino al arrancar (codigo $($p.ExitCode))." }
-        if ((Get-Date) -gt $limite) { throw 'El script de transforms no termino de arrancar en 15 s.' }
+        if ($p.HasExited) { throw "El script de transforms terminó al arrancar (código $($p.ExitCode))." }
+        if ((Get-Date) -gt $limite) { throw 'El script de transforms no terminó de arrancar en 15 s.' }
         Start-Sleep -Milliseconds 100
     }
     $p
@@ -230,7 +230,7 @@ function Poner-Respuesta([int]$estado, $cuerpo, [int]$pendiente = 0) {
 function Eventos() {
     $log = Join-Path $prueba 'envios.log'
     if (-not (Test-Path $log)) { return @() }
-    # El transporte de prueba puede estar escribiendo: si el archivo esta tomado, se reintenta.
+    # El transporte de prueba puede estar escribiendo: si el archivo está tomado, se reintenta.
     for ($i = 1; ; $i++) {
         try { $lineas = [IO.File]::ReadAllLines($log, [Text.Encoding]::UTF8); break }
         catch { if ($i -ge 50) { throw }; Start-Sleep -Milliseconds 20 }
@@ -246,10 +246,10 @@ $script:textoAtajo = 'texto de prueba del atajo'
 $script:control = 'valor de control del portapapeles'
 $script:reintentos = 0
 
-# Dispara un atajo desde el conductor (otro proceso) y devuelve lo que este observo. Afirma foco y seleccion.
-# Si transforms avisa que no hay texto seleccionado, su Ctrl+C no llego a copiar porque otro proceso (el servicio del
-# portapapeles de Windows) tenia el portapapeles abierto; en ese camino no envia nada ni toca el texto, asi que se
-# repite el disparo hasta dos veces. Cada repeticion se cuenta en el resumen.
+# Dispara un atajo desde el conductor (otro proceso) y devuelve lo que este observó. Afirma foco y selección.
+# Si transforms avisa que no hay texto seleccionado, su Ctrl+C no llegó a copiar porque otro proceso (el servicio del
+# portapapeles de Windows) tenía el portapapeles abierto; en ese camino no envía nada ni toca el texto, así que se
+# repite el disparo hasta dos veces. Cada repetición se cuenta en el resumen.
 function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$accion = 'atajo', [int]$esperaMs = 4000, [string]$atajo2 = '') {
     for ($intento = 1; ; $intento++) {
         $script:control = 'control-' + (Aleatorio)
@@ -260,10 +260,10 @@ function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$acc
         Remove-Item $rutaResultado -ErrorAction SilentlyContinue
         [IO.File]::WriteAllText($rutaPlan, $plan, (New-Object Text.UTF8Encoding $false))
         $r = Correr-Ahk @((Join-Path $PSScriptRoot 'atajo\conductor.ahk'), $rutaPlan, $rutaResultado) 30000
-        Afirmar ($r.Codigo -eq 0) "el conductor fallo: $($r.Errores)"
+        Afirmar ($r.Codigo -eq 0) "el conductor falló: $($r.Errores)"
         $res = Get-Content $rutaResultado -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:ultimoAtajo = $res
-        Afirmar ($res.activa -eq 1 -and $res.foco -eq 1 -and $res.seleccion -eq 1) "la ventana de prueba no tuvo foco o seleccion (activa=$($res.activa) foco=$($res.foco) seleccion=$($res.seleccion)): hace falta la sesion de escritorio sin otra ventana que robe el foco"
+        Afirmar ($res.activa -eq 1 -and $res.foco -eq 1 -and $res.seleccion -eq 1) "la ventana de prueba no tuvo foco o selección (activa=$($res.activa) foco=$($res.foco) selección=$($res.seleccion)): hace falta la sesión de escritorio sin otra ventana que robe el foco"
         $errores = Join-Path $prueba 'errores.log'
         if (Test-Path $errores) { throw "transforms registro un error: $(Get-Content $errores -Raw)" }
         $sinCopia = @($res.avisos | Where-Object { $_ -like 'No hay texto seleccionado*' }).Count -and $res.textoFinal -ceq $textoAtajo
@@ -283,12 +283,12 @@ function Afirmar-Pegado($res, [string]$esperado, [string]$que) {
     Igual $control $res.portapapeles "$que, portapapeles restaurado"
 }
 
-# Compara el envio que recibio el transporte con lo que imprime la entrada sin red para el mismo transform y texto.
+# Compara el envío que recibió el transporte con lo que imprime la entrada sin red para el mismo transform y texto.
 # El valor del encabezado de la clave tiene que ser el SHA256 de la clave esperada; se lo cambia por <clave> para comparar.
 function Afirmar-IgualSinRed($envio, [string]$transform, [string]$claveEsperada, [string]$carpeta = $raiz) {
     $sinRed = Pedido-SinRed $transform $textoAtajo $carpeta
     Igual 0 $sinRed.Codigo "entrada sin red de [$transform] ($($sinRed.Errores))"
-    Igual 'POST' $envio.metodo "metodo de [$transform]"
+    Igual 'POST' $envio.metodo "método de [$transform]"
     Igual $sinRed.Url $envio.url "URL de [$transform]"
     $hash = Sha256 $claveEsperada
     $normalizados = foreach ($e in $envio.encabezados) {
@@ -312,7 +312,7 @@ function Respuesta-Anthropic([string]$texto = 'RESULTADO DE PRUEBA', [string]$st
         content = @(@{ type = 'text'; text = $texto }); usage = @{ input_tokens = 10; output_tokens = 5 } }
 }
 
-# --- Preparacion -------------------------------------------------------------------------------------------------
+# --- Preparación -------------------------------------------------------------------------------------------------
 
 $ahk = Buscar-AutoHotkey
 $rutaLocal = Join-Path $raiz 'config.local.ini'
@@ -342,7 +342,7 @@ try {
             foreach ($fallbacks in 'default', 'off') {
                 $dir = Nueva-Raiz "[general]`r`nthinking=$thinking`r`nfallbacks=$fallbacks`r`n"
                 $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
-                Igual 0 $p.Codigo "codigo con thinking=$thinking fallbacks=$fallbacks ($($p.Errores))"
+                Igual 0 $p.Codigo "código con thinking=$thinking fallbacks=$fallbacks ($($p.Errores))"
                 $c = $p.Cuerpo | ConvertFrom-Json
                 if ($thinking -eq 'auto') { Afirmar (-not ($c.PSObject.Properties.Name -contains 'thinking')) 'thinking=auto no debe mandar el campo' }
                 else { Igual $thinking $c.thinking.type "thinking.type con thinking=$thinking" }
@@ -366,13 +366,13 @@ try {
         foreach ($k in 'thinking', 'fallbacks', 'provider') {
             $dir = Nueva-Raiz "[general]`r`n$k=raro`r`n"
             $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
-            Igual 3 $p.Codigo "codigo con $k=raro"
+            Igual 3 $p.Codigo "código con $k=raro"
             Igual '' $p.Salida "salida con $k=raro"
             Afirmar ($p.Errores -match [regex]::Escape("$k=raro")) "el mensaje no nombra $k=raro: $($p.Errores)"
         }
     }
 
-    Prueba 'sin red: fusion por clave (clave local que pisa, seccion local nueva, seccion base intacta)' {
+    Prueba 'sin red: fusión por clave (clave local que pisa, sección local nueva, sección base intacta)' {
         $dir = Nueva-Raiz "[general]`r`nmodel=modelo-local`r`n[pulir]`r`nlabel=Corrigiendo`r`n[nueva]`r`nhotkey=^!F7`r`nprompt=ingles-a-espanol.md`r`nlabel=Nueva`r`n"
         $pulir = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
         Igual 0 $pulir.Codigo "pulir ($($pulir.Errores))"
@@ -381,15 +381,15 @@ try {
         Igual 'medium' $c.output_config.effort 'effort de pulir (de config.ini)'
         Igual 'between_tools' $c.thinking.type 'thinking de pulir (de config.ini)'
         $promptPulir = (Get-Content (Join-Path $raiz 'prompts\pulir-espanol.md') -Raw -Encoding UTF8).Trim()
-        Afirmar ($c.system[0].text.EndsWith($promptPulir)) 'pulir perdio su prompt de config.ini al fusionar [pulir]'
+        Afirmar ($c.system[0].text.EndsWith($promptPulir)) 'pulir perdió su prompt de config.ini al fusionar [pulir]'
         $nueva = Pedido-SinRed 'nueva' 'Texto de prueba.' $dir
-        Igual 0 $nueva.Codigo "seccion nueva del local ($($nueva.Errores))"
+        Igual 0 $nueva.Codigo "sección nueva del local ($($nueva.Errores))"
         $c = $nueva.Cuerpo | ConvertFrom-Json
         $promptEspanol = (Get-Content (Join-Path $raiz 'prompts\ingles-a-espanol.md') -Raw -Encoding UTF8).Trim()
-        Afirmar ($c.system[0].text.EndsWith($promptEspanol)) 'la seccion nueva no usa su prompt'
-        Igual 'modelo-local' $c.model 'model de la seccion nueva'
+        Afirmar ($c.system[0].text.EndsWith($promptEspanol)) 'la sección nueva no usa su prompt'
+        Igual 'modelo-local' $c.model 'model de la sección nueva'
         $espanol = Pedido-SinRed 'espanol' 'Texto de prueba.' $dir
-        Igual 0 $espanol.Codigo "seccion solo de config.ini ($($espanol.Errores))"
+        Igual 0 $espanol.Codigo "sección solo de config.ini ($($espanol.Errores))"
         Igual 'modelo-local' ($espanol.Cuerpo | ConvertFrom-Json).model 'model de espanol'
     }
 
@@ -410,7 +410,7 @@ try {
 
     Prueba 'sin red: un transform que no existe sale 2' {
         $p = Pedido-SinRed 'no-existe'
-        Igual 2 $p.Codigo 'codigo'
+        Igual 2 $p.Codigo 'código'
         Igual '' $p.Salida 'salida'
     }
 
@@ -418,7 +418,7 @@ try {
         foreach ($effort in 'none', 'low', 'medium', 'high') {
             $dir = Nueva-Raiz "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=$effort`r`nmax_tokens=16000`r`n"
             $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
-            Igual 0 $p.Codigo "codigo con effort=$effort ($($p.Errores))"
+            Igual 0 $p.Codigo "código con effort=$effort ($($p.Errores))"
             Igual 'https://api.openai.com/v1/responses' $p.Url 'URL'
             Igual 'Content-Type: application/json | Authorization: Bearer <clave>' (($p.Encabezados | ForEach-Object { $_ -join ': ' }) -join ' | ') 'encabezados'
             $c = $p.Cuerpo | ConvertFrom-Json
@@ -439,7 +439,7 @@ try {
             foreach ($fallbacks in 'default', 'off') {
                 $dir = Nueva-Raiz "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`nthinking=$thinking`r`nfallbacks=$fallbacks`r`n"
                 $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
-                Igual 0 $p.Codigo "codigo con thinking=$thinking fallbacks=$fallbacks ($($p.Errores))"
+                Igual 0 $p.Codigo "código con thinking=$thinking fallbacks=$fallbacks ($($p.Errores))"
                 $todo = $p.Salida
                 if ($null -eq $base) { $base = $todo } else { Igual $base $todo "pedido con thinking=$thinking fallbacks=$fallbacks" }
             }
@@ -456,10 +456,10 @@ try {
         [IO.File]::WriteAllText($rutaCasos, (ConvertTo-Json @($lista) -Depth 20), (New-Object Text.UTF8Encoding $false))
         Remove-Item $rutaResultado -ErrorAction SilentlyContinue
         $r = Correr-Ahk @((Join-Path $PSScriptRoot 'respuestas.ahk'), $rutaCasos, $rutaResultado)
-        Afirmar ($r.Codigo -eq 0) "respuestas.ahk fallo: $($r.Errores)"
+        Afirmar ($r.Codigo -eq 0) "respuestas.ahk falló: $($r.Errores)"
         $porNombre = @{}
         foreach ($x in (Get-Content $rutaResultado -Raw -Encoding UTF8 | ConvertFrom-Json)) {
-            Igual 1 $x.envios "envios del caso $($x.nombre)"
+            Igual 1 $x.envios "envíos del caso $($x.nombre)"
             $porNombre[$x.nombre] = $x
         }
         $porNombre
@@ -471,11 +471,11 @@ try {
                 @{ type = 'thinking'; thinking = 'pienso'; signature = 'x' }, @{ type = 'text'; text = 'Hola' }, @{ type = 'text'; text = ' mundo' }) } },
             @{ nombre = 'max_tokens'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'max_tokens'; content = @(@{ type = 'text'; text = 'cortado' }) } },
             @{ nombre = 'refusal'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'refusal'; content = @(@{ type = 'text'; text = 'no' }) } },
-            @{ nombre = 'vacia'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'solo pienso'; signature = 'x' }) } }
+            @{ nombre = 'vacía'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'solo pienso'; signature = 'x' }) } }
         )
         $r = Correr-Respuestas $casos
         Igual 'Hola mundo' $r['texto'].texto 'texto con bloques de razonamiento y de texto'
-        foreach ($n in 'max_tokens', 'refusal', 'vacia') {
+        foreach ($n in 'max_tokens', 'refusal', 'vacía') {
             Afirmar ($null -eq $r[$n].texto) "la respuesta $n produjo texto para pegar"
             Afirmar ($r[$n].error) "la respuesta $n no dio un motivo"
         }
@@ -520,10 +520,10 @@ try {
         Afirmar ($r['failed'].error -match 'failed') "motivo de failed: $($r['failed'].error)"
     }
 
-    Prueba 'respuestas de OpenAI: 401, 429 por falta de credito y 429 por ritmo tienen cada uno su aviso' {
+    Prueba 'respuestas de OpenAI: 401, 429 por falta de crédito y 429 por ritmo tienen cada uno su aviso' {
         $cobro = @(@{ nombre = 'tipo insufficient_quota'; error = @{ type = 'insufficient_quota'; code = 'insufficient_quota'; message = 'x' } })
         foreach ($codigo in 'credit_balance_exhausted', 'project_spend_limit_exceeded', 'organization_spend_limit_exceeded', 'organization_usage_limit_exceeded') {
-            $cobro += @{ nombre = "codigo $codigo"; error = @{ type = 'invalid_request_error'; code = $codigo; message = 'x' } }
+            $cobro += @{ nombre = "código $codigo"; error = @{ type = 'invalid_request_error'; code = $codigo; message = 'x' } }
         }
         $casos = @(
             @{ nombre = '401'; cfg = $cfgOpenAI; estado = 401; cuerpo = @{ error = @{ type = 'invalid_request_error'; code = 'invalid_api_key'; message = 'Incorrect API key provided.' } } },
@@ -534,14 +534,14 @@ try {
         foreach ($c in $cobro) { Igual $avisoCobro $r[$c.nombre].error "aviso de $($c.nombre)" }
         Afirmar ($r['401'].error -match '401') "aviso de 401: $($r['401'].error)"
         Afirmar ($r['ritmo'].error -match '429') "aviso de 429 por ritmo: $($r['ritmo'].error)"
-        Afirmar ($avisoCobro -match '429' -and $avisoCobro -match 'platform\.openai\.com') "aviso de 429 por credito: $avisoCobro"
+        Afirmar ($avisoCobro -match '429' -and $avisoCobro -match 'platform\.openai\.com') "aviso de 429 por crédito: $avisoCobro"
         Afirmar ((@($r['401'].error, $r['ritmo'].error, $avisoCobro) | Sort-Object -Unique).Count -eq 3) 'los tres avisos tienen que ser distintos'
         foreach ($n in $r.Keys) { Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar" }
     }
 
     # --- tests\probar.ps1 ----------------------------------------------------------------------------------------
 
-    # Sustituto de Invoke-RestMethod, definido en el ambito que llama a probar.ps1: guarda el pedido (con la clave
+    # Sustituto de Invoke-RestMethod, definido en el ámbito que llama a probar.ps1: guarda el pedido (con la clave
     # cambiada por su SHA256) y devuelve una respuesta del proveedor de la URL para que el script termine.
     $capturasDePrueba = New-Object System.Collections.Generic.List[object]
     function Invoke-RestMethod {
@@ -586,14 +586,14 @@ try {
         else { Igual ('sha256:' + (Sha256 $clave)) $captura.Encabezados['x-api-key'] 'SHA256 de x-api-key' }
     }
 
-    Prueba 'probar.ps1: cada combinacion de thinking y fallbacks arma el pedido de la entrada sin red' {
+    Prueba 'probar.ps1: cada combinación de thinking y fallbacks arma el pedido de la entrada sin red' {
         try {
             foreach ($thinking in 'auto', 'adaptive', 'between_tools', 'disabled') {
                 foreach ($fallbacks in 'default', 'off') {
                     Escribir-LocalDelCheckout "[general]`r`nthinking=$thinking`r`nfallbacks=$fallbacks`r`n"; $script:creoLocal = $true
                     $capturasDePrueba.Clear()
                     & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
-                    Igual 1 $capturasDePrueba.Count "envios con thinking=$thinking fallbacks=$fallbacks"
+                    Igual 1 $capturasDePrueba.Count "envíos con thinking=$thinking fallbacks=$fallbacks"
                     Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('system', 'messages') @('x-api-key', 'content-type') $claveA
                     Igual $textoCorto (($capturasDePrueba[0].Cuerpo | ConvertFrom-Json).messages[0].content) 'texto del caso'
                 }
@@ -601,10 +601,26 @@ try {
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
-    Prueba 'probar.ps1: sin -Casos usa tests\casos, con un envio por caso' {
+    # LeerIni usa Map, que distingue mayúsculas: una sección [General] o una clave Model= del local no pisan [general]
+    # ni model. probar.ps1 tiene que fusionar igual.
+    Prueba 'probar.ps1: [General] y Model= del config.local.ini se fusionan como en la entrada sin red' {
+        try {
+            foreach ($local in "[General]`r`nmodel=modelo-seccion`r`n", "[general]`r`nModel=modelo-clave`r`n") {
+                $que = ($local -split "`r`n")[0..1] -join ' '
+                Escribir-LocalDelCheckout $local; $script:creoLocal = $true
+                $capturasDePrueba.Clear()
+                & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+                Igual 1 $capturasDePrueba.Count "envíos con $que"
+                Igual 'claude-sonnet-5-5' (($capturasDePrueba[0].Cuerpo | ConvertFrom-Json).model) "model de probar.ps1 con $que"
+                Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('system', 'messages') @('x-api-key', 'content-type') $claveA
+            }
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    Prueba 'probar.ps1: sin -Casos usa tests\casos, con un envío por caso' {
         $capturasDePrueba.Clear()
         & $probar -Solo pulir-espanol | Out-Null
-        Igual (@(Get-ChildItem (Join-Path $PSScriptRoot 'casos\pulir-espanol') -Filter *.txt).Count) $capturasDePrueba.Count 'envios'
+        Igual (@(Get-ChildItem (Join-Path $PSScriptRoot 'casos\pulir-espanol') -Filter *.txt).Count) $capturasDePrueba.Count 'envíos'
     }
 
     Prueba 'probar.ps1: la clave del registro gana a la del entorno de la consola' {
@@ -623,7 +639,7 @@ try {
             Poner-Clave $claveO
             $capturasDePrueba.Clear()
             & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
-            Igual 1 $capturasDePrueba.Count 'envios'
+            Igual 1 $capturasDePrueba.Count 'envíos'
             Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('instructions', 'input') @('Authorization', 'Content-Type') $claveO
             Igual $textoCorto (($capturasDePrueba[0].Cuerpo | ConvertFrom-Json).input) 'texto del caso'
         } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
@@ -631,7 +647,7 @@ try {
 
     # Con -ArchivoClave el archivo lleva solo el comienzo que define a cada proveedor (sk-ant-, sk-) o un texto sin
     # forma de clave: alcanza para la regla y no se guarda en disco nada parecido a una clave.
-    Prueba 'probar.ps1: guarda de proveedor, sin envios con la clave del registro ni con -ArchivoClave' {
+    Prueba 'probar.ps1: guarda de proveedor, sin envíos con la clave del registro ni con -ArchivoClave' {
         $archivo = Join-Path $temporal 'clave.txt'
         $casosGuarda = @(
             @{ Que = 'clave de Anthropic con provider=openai'; Provider = 'openai'; Registro = $claveA; Archivo = 'sk-ant-' },
@@ -645,13 +661,13 @@ try {
                 $capturasDePrueba.Clear()
                 $fallo = $null
                 try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
-                Igual 0 $capturasDePrueba.Count "envios con $($c.Que) del registro"
-                Afirmar $fallo "probar.ps1 no fallo con $($c.Que) del registro"
+                Igual 0 $capturasDePrueba.Count "envíos con $($c.Que) del registro"
+                Afirmar $fallo "probar.ps1 no falló con $($c.Que) del registro"
                 [IO.File]::WriteAllText($archivo, $c.Archivo, (New-Object Text.UTF8Encoding $false))
                 $fallo = $null
                 try { & $probar -Solo pulir-espanol -Casos $casosCorto -ArchivoClave $archivo | Out-Null } catch { $fallo = $_.Exception.Message }
-                Igual 0 $capturasDePrueba.Count "envios con $($c.Que) de -ArchivoClave"
-                Afirmar $fallo "probar.ps1 no fallo con $($c.Que) de -ArchivoClave"
+                Igual 0 $capturasDePrueba.Count "envíos con $($c.Que) de -ArchivoClave"
+                Afirmar $fallo "probar.ps1 no falló con $($c.Que) de -ArchivoClave"
                 if ($c.Provider -eq 'openai') { Afirmar ($fallo -match 'Anthropic' -and $fallo -match 'OpenAI') "el motivo no nombra a los dos proveedores: $fallo" }
             }
         } finally { Poner-Clave $claveA; Remove-Item $rutaLocal, $archivo -ErrorAction SilentlyContinue }
@@ -660,11 +676,11 @@ try {
     # --- Recorrido del atajo -------------------------------------------------------------------------------------
 
     $referencia = @{}
-    Prueba "atajo: referencia de $commitBase, un envio por invocacion" {
+    Prueba "atajo: referencia de $commitBase, un envío por invocación" {
         $zip = Join-Path $temporal 'base.zip'
         $dirBase = Join-Path $temporal 'base'
         git -C $raiz archive --format=zip -o $zip $commitBase
-        Afirmar ($LASTEXITCODE -eq 0) "git archive $commitBase fallo"
+        Afirmar ($LASTEXITCODE -eq 0) "git archive $commitBase falló"
         Expand-Archive $zip $dirBase
         $ruta = Join-Path $dirBase 'transforms.ahk'
         $fuente = [IO.File]::ReadAllText($ruta)
@@ -681,7 +697,7 @@ try {
                 $antes = @(Envios).Count
                 $res = Disparar $p $t[1]
                 $nuevos = @(Envios)
-                Igual 1 ($nuevos.Count - $antes) "envios de [$($t[0])] en $commitBase (avisos: $($res.avisos -join " / "))"
+                Igual 1 ($nuevos.Count - $antes) "envíos de [$($t[0])] en $commitBase (avisos: $($res.avisos -join " / "))"
                 Afirmar-Pegado $res 'RESULTADO DE PRUEBA' "[$($t[0])] en $commitBase"
                 $referencia[$t[0]] = $nuevos[-1]
             }
@@ -701,7 +717,7 @@ try {
                 $antes = @(Envios).Count
                 $res = Disparar $p $t[1]
                 $nuevos = @(Envios)
-                Igual 1 ($nuevos.Count - $antes) "envios de [$($t[0])] (avisos: $($res.avisos -join " / "))"
+                Igual 1 ($nuevos.Count - $antes) "envíos de [$($t[0])] (avisos: $($res.avisos -join " / "))"
                 Afirmar-Pegado $res 'RESULTADO DE PRUEBA' "[$($t[0])]"
                 $envio = $nuevos[-1]
                 $ref = $referencia[$t[0]]
@@ -722,7 +738,7 @@ try {
                 Poner-Respuesta 200 $caso[1]
                 $antes = @(Envios).Count
                 $res = Disparar $p '^!e' 'atajo' 1500
-                Igual 1 (@(Envios).Count - $antes) "envios con $($caso[0])"
+                Igual 1 (@(Envios).Count - $antes) "envíos con $($caso[0])"
                 Afirmar-SinCambios $res $caso[0]
             }
             Poner-Respuesta 200 (Respuesta-Anthropic)
@@ -730,30 +746,30 @@ try {
             Poner-Clave $claveNueva
             $res = Disparar $p '^!e'
             Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'con la clave nueva'
-            Igual ('sha256:' + (Sha256 $claveNueva)) (Encabezado (@(Envios)[-1]) 'x-api-key') 'SHA256 de x-api-key despues de cambiar el registro'
+            Igual ('sha256:' + (Sha256 $claveNueva)) (Encabezado (@(Envios)[-1]) 'x-api-key') 'SHA256 de x-api-key después de cambiar el registro'
         } finally { Poner-Clave $claveA; Parar $p }
     }
 
-    Prueba 'atajo: Esc cancela, un pedido pendiente no admite otro y despues se puede volver a pegar' {
+    Prueba 'atajo: Esc cancela, un pedido pendiente no admite otro y después se puede volver a pegar' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic) 1
             $res = Disparar $p '^!e' 'esc'
-            Igual 1 (@(Envios).Count) 'envios antes de Esc'
+            Igual 1 (@(Envios).Count) 'envíos antes de Esc'
             Igual 1 (@(Eventos | Where-Object evento -eq 'abort').Count) 'Abort al pulsar Esc'
             Afirmar-SinCambios $res 'Esc'
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'despues de Esc'
+            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después de Esc'
 
             Limpiar-Log
             Poner-Respuesta 200 (Respuesta-Anthropic) 1
             $res = Disparar $p '^!e' 'ocupado' 4000 '^!s'
-            Igual 1 $res.enviosDurante 'envios con otra invocacion durante el pedido pendiente'
-            Igual 1 (@(Envios).Count) 'envios en total'
+            Igual 1 $res.enviosDurante 'envíos con otra invocación durante el pedido pendiente'
+            Igual 1 (@(Envios).Count) 'envíos en total'
             Afirmar-SinCambios $res 'pedido pendiente cancelado'
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            Afirmar-Pegado (Disparar $p '^!s') 'RESULTADO DE PRUEBA' 'despues del pedido pendiente'
+            Afirmar-Pegado (Disparar $p '^!s') 'RESULTADO DE PRUEBA' 'después del pedido pendiente'
         } finally { Parar $p }
     }
 
@@ -773,7 +789,7 @@ try {
     foreach ($d in $desconocidos) { $localAtajo += "[$($d[0])]`r`nhotkey=$($d[1])`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`n$($d[3])=raro`r`n" }
     $localAtajo += "[plazo]`r`nhotkey=^+!F8`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`ntimeout_s=1`r`n"
 
-    Prueba 'atajo: con config.local.ini cada combinacion de thinking y fallbacks envia una vez lo de la entrada sin red' {
+    Prueba 'atajo: con config.local.ini cada combinación de thinking y fallbacks envía una vez lo de la entrada sin red' {
         Escribir-LocalDelCheckout $localAtajo; $script:creoLocal = $true
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
@@ -784,7 +800,7 @@ try {
                 $antes = @(Envios).Count
                 $res = Disparar $p $t[1]
                 $nuevos = @(Envios)
-                Igual 1 ($nuevos.Count - $antes) "envios de [$($t[0])] (avisos: $($res.avisos -join " / "))"
+                Igual 1 ($nuevos.Count - $antes) "envíos de [$($t[0])] (avisos: $($res.avisos -join " / "))"
                 Afirmar-Pegado $res 'RESULTADO DE PRUEBA' "[$($t[0])]"
                 Afirmar-IgualSinRed $nuevos[-1] $t[0] $claveA
             }
@@ -795,31 +811,31 @@ try {
         } finally { Parar $p }
     }
 
-    Prueba 'atajo: un valor desconocido no envia, avisa nombrando la clave y deja el texto y el portapapeles' {
+    Prueba 'atajo: un valor desconocido no envía, avisa nombrando la clave y deja el texto y el portapapeles' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic)
             foreach ($d in $desconocidos) {
                 $res = Disparar $p $d[2] 'atajo' 1500
-                Igual 0 (@(Envios).Count) "envios con $($d[3])=raro"
+                Igual 0 (@(Envios).Count) "envíos con $($d[3])=raro"
                 Afirmar-SinCambios $res "$($d[3])=raro"
-                Afirmar (@($res.avisos | Where-Object { $_ -match [regex]::Escape("$($d[3])=raro") }).Count) "no aparecio el aviso que nombra $($d[3])=raro (avisos: $($res.avisos -join ' / '))"
+                Afirmar (@($res.avisos | Where-Object { $_ -match [regex]::Escape("$($d[3])=raro") }).Count) "no apareció el aviso que nombra $($d[3])=raro (avisos: $($res.avisos -join ' / '))"
             }
         } finally { Parar $p }
     }
 
-    Prueba 'atajo: al vencer timeout_s aborta, deja todo como estaba y la invocacion siguiente pega' {
+    Prueba 'atajo: al vencer timeout_s aborta, deja todo como estaba y la invocación siguiente pega' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic) 1
             $res = Disparar $p '^+!{F8}' 'plazo' 3000
-            Igual 1 (@(Envios).Count) 'envios'
+            Igual 1 (@(Envios).Count) 'envíos'
             Igual 1 (@(Eventos | Where-Object evento -eq 'abort').Count) 'Abort al vencer el plazo'
             Afirmar-SinCambios $res 'plazo vencido'
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            Afirmar-Pegado (Disparar $p '^+!{F8}') 'RESULTADO DE PRUEBA' 'despues del plazo vencido'
+            Afirmar-Pegado (Disparar $p '^+!{F8}') 'RESULTADO DE PRUEBA' 'después del plazo vencido'
         } finally { Parar $p }
     }
     Remove-Item $rutaLocal -ErrorAction SilentlyContinue
@@ -831,7 +847,7 @@ try {
         $r
     }
 
-    Prueba 'atajo: con provider=openai envia una vez lo de la entrada sin red, con Bearer y la clave del registro' {
+    Prueba 'atajo: con provider=openai envía una vez lo de la entrada sin red, con Bearer y la clave del registro' {
         Escribir-LocalDelCheckout $localOpenAI; $script:creoLocal = $true
         Poner-Clave $claveO
         Limpiar-Log
@@ -839,7 +855,7 @@ try {
         try {
             Poner-Respuesta 200 (Respuesta-OpenAI)
             $res = Disparar $p '^!e'
-            Igual 1 (@(Envios).Count) 'envios'
+            Igual 1 (@(Envios).Count) 'envíos'
             Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'respuesta completa'
             Afirmar-IgualSinRed (@(Envios)[-1]) 'pulir' $claveO
             $casos = @(@('incomplete', (Respuesta-OpenAI 'incomplete')), @('refusal', (Respuesta-OpenAI 'completed' @(@{ type = 'refusal'; refusal = 'No.' }))))
@@ -847,13 +863,13 @@ try {
                 Poner-Respuesta 200 $caso[1]
                 $antes = @(Envios).Count
                 $res = Disparar $p '^!e' 'atajo' 1500
-                Igual 1 (@(Envios).Count - $antes) "envios con $($caso[0])"
+                Igual 1 (@(Envios).Count - $antes) "envíos con $($caso[0])"
                 Afirmar-SinCambios $res $caso[0]
             }
         } finally { Poner-Clave $claveA; Parar $p }
     }
 
-    Prueba 'atajo: guarda de proveedor, sin envios y con el aviso que nombra a los dos' {
+    Prueba 'atajo: guarda de proveedor, sin envíos y con el aviso que nombra a los dos' {
         Escribir-LocalDelCheckout $localOpenAI; $script:creoLocal = $true
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
@@ -865,12 +881,12 @@ try {
             foreach ($c in $casos) {
                 Poner-Clave $c[1]
                 $res = Disparar $p $c[2] 'atajo' 1500
-                Igual 0 (@(Envios).Count) "envios con $($c[0])"
+                Igual 0 (@(Envios).Count) "envíos con $($c[0])"
                 Afirmar-SinCambios $res $c[0]
                 if ($c[3]) {
-                    Afirmar (@($res.avisos | Where-Object { $_ -match 'Anthropic' -and $_ -match 'OpenAI' -and $_ -match 'provider=' }).Count) "no aparecio el aviso que nombra a los dos proveedores con $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                    Afirmar (@($res.avisos | Where-Object { $_ -match 'Anthropic' -and $_ -match 'OpenAI' -and $_ -match 'provider=' }).Count) "no apareció el aviso que nombra a los dos proveedores con $($c[0]) (avisos: $($res.avisos -join ' / '))"
                 } else {
-                    Afirmar (@($res.avisos | Where-Object { $_ -match 'sk-ant-' -and $_ -match 'TRANSFORMS_API_KEY' }).Count) "no aparecio el aviso de clave desconocida con $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                    Afirmar (@($res.avisos | Where-Object { $_ -match 'sk-ant-' -and $_ -match 'TRANSFORMS_API_KEY' }).Count) "no apareció el aviso de clave desconocida con $($c[0]) (avisos: $($res.avisos -join ' / '))"
                 }
             }
         } finally { Poner-Clave $claveA; Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
@@ -883,12 +899,12 @@ try {
         $script:procesos.Add($p)
         try {
             Start-Sleep -Milliseconds 1500
-            Afirmar (-not $p.HasExited) 'transforms.ahk no quedo corriendo'
+            Afirmar (-not $p.HasExited) 'transforms.ahk no quedó corriendo'
             $pidAntes = $p.Id
             $s = Pedido-SinRed 'pulir'
             Igual 0 $s.Codigo "entrada sin red ($($s.Errores))"
             Start-Sleep -Milliseconds 500
-            Afirmar (-not $p.HasExited) 'transforms.ahk termino despues de la entrada sin red'
+            Afirmar (-not $p.HasExited) 'transforms.ahk terminó después de la entrada sin red'
             $vivos = @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -match [regex]::Escape((Join-Path $raiz 'transforms.ahk')) })
             Igual $pidAntes (($vivos | ForEach-Object ProcessId) -join ',') 'PID de transforms.ahk'
         } finally { Parar $p }
@@ -906,6 +922,6 @@ try {
 $fallas = @($script:resultados | Where-Object { -not $_.Paso })
 Write-Host ''
 Write-Host "$($script:resultados.Count) pruebas, $($script:resultados.Count - $fallas.Count) pasaron, $($fallas.Count) fallaron."
-if ($script:reintentos) { Write-Host "Disparos repetidos porque transforms no pudo copiar la seleccion: $($script:reintentos)." }
+if ($script:reintentos) { Write-Host "Disparos repetidos porque transforms no pudo copiar la selección: $($script:reintentos)." }
 if ($fallas.Count) { exit 1 }
 exit 0

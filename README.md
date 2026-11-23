@@ -26,11 +26,12 @@ Script de AutoHotkey v2 que queda residente en la bandeja. Seleccionás texto en
 
 ## Configuración
 
-`config.ini` es el archivo versionado: lo actualiza `git pull`. Los cambios propios van en `config.local.ini`, en la misma carpeta, que git ignora (igual que los backups `*.backup-*`). Al cargar, cada sección de `config.ini` se combina con la del mismo nombre de `config.local.ini`, que gana clave por clave sin reemplazar la sección entera; una sección que solo existe en el local se agrega, así que un transform propio funciona. Después cada transform toma los valores de `[general]` que no define él mismo. Por ejemplo, este `config.local.ini` usa Opus en todos los transforms salvo en `agente`, que razona menos, y cambia el aviso de `pulir`:
+`config.ini` es el archivo versionado: lo actualiza `git pull`. Los cambios propios van en `config.local.ini`, en la misma carpeta, que git ignora (igual que los backups `*.backup-*`). Al cargar, cada sección de `config.ini` se combina con la del mismo nombre de `config.local.ini`, que gana clave por clave sin reemplazar la sección entera; una sección que solo existe en el local se agrega, así que un transform propio funciona. Después cada transform toma los valores de `[general]` que no define él mismo. Por ejemplo, este `config.local.ini` usa Opus en todos los transforms, con `agente` razonando menos, y cambia el aviso de `pulir`. Pone `thinking=adaptive` porque Opus 5.5 razona siempre y rechaza con un 400 el `between_tools` que trae `config.ini`:
 
 ```ini
 [general]
 model=claude-opus-5-5
+thinking=adaptive
 
 [agente]
 effort=low
@@ -74,7 +75,7 @@ transforms habla con un proveedor por vez, el que dice `provider`, y usa una sol
 
 Antes de cada envío, transforms comprueba que la clave sea del proveedor configurado, por cómo empieza: las de Anthropic empiezan con `sk-ant-`; las demás que empiezan con `sk-` son de OpenAI, salvo las `sk-or-` de OpenRouter. Si la clave es del otro proveedor o no tiene ninguna de esas formas, el atajo avisa nombrando a los dos y no envía nada: así un `provider` editado a mano no manda la clave al servidor equivocado.
 
-Para cambiar de proveedor, volvé a correr la guía de transforms de Agentic Manager con la clave del otro: guarda la clave nueva y escribe `provider` y el modelo. A mano: reemplazá el valor de `TRANSFORMS_API_KEY` y cambiá `provider`, `model` y `effort` en `[general]` de `config.local.ini`.
+Para cambiar de proveedor, volvé a correr la guía de transforms de Agentic Manager con la clave del otro: guarda la clave nueva y escribe `provider` y el modelo. A mano: reemplazá el valor de `TRANSFORMS_API_KEY` y cambiá en `[general]` de `config.local.ini` `provider`, `model`, `effort`, `thinking` y `fallbacks` (los dos últimos solo valen con Anthropic, y el `thinking` tiene que ser uno que el modelo admita; ver la tabla de niveles en [Configuración](#configuración)).
 
 ## Cambiar un transform
 

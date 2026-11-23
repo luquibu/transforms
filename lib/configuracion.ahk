@@ -1,6 +1,6 @@
 ; Carga de la configuración que comparten transforms.ahk y tests\pedido-sin-red.ahk.
 
-; Devuelve un Map nombre → configuración efectiva de cada transform de la carpeta raiz.
+; Devuelve un Map nombre → configuración efectiva de cada transform de la carpeta raíz.
 ; config.local.ini, si existe, se fusiona con config.ini por clave: cada clave suya pisa la de config.ini en la sección
 ; del mismo nombre y una sección que solo existe en el local se agrega. Después cada transform pisa los valores de [general].
 ; Un transform cuyo prompt no se puede leer queda como el Error que lo impidió, para que lo informe quien lo use.
