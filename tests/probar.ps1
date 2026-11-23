@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Corre los casos de tests\casos contra la API de Claude con la misma configuración que transforms.ahk
-y guarda cada salida en tests\salidas\<prompt>\ para revisarla.
+Corre los casos de tests\casos contra la API del proveedor con la misma configuración que transforms.ahk
+(config.ini fusionado con config.local.ini) y guarda cada salida en tests\salidas\<prompt>\ para revisarla.
 
 .PARAMETER Solo
 Nombre del prompt (por ejemplo pulir-espanol) para correr solo sus casos.
@@ -10,19 +10,28 @@ Nombre del prompt (por ejemplo pulir-espanol) para correr solo sus casos.
 Vuelve a aplicar el prompt sobre su propia salida (<caso>.2.txt) para ver si cambia poco o nada.
 
 .PARAMETER ArchivoClave
-Archivo con la clave de API. Sin este parámetro se usa la variable de entorno TRANSFORMS_API_KEY.
+Archivo con la clave de API. Sin este parámetro se usa TRANSFORMS_API_KEY como en transforms.ahk: primero el valor
+guardado en el registro (HKCU\Environment) y, si no hay, el del entorno de esta consola.
+
+.PARAMETER Casos
+Carpeta con una subcarpeta de casos por prompt, con la misma forma que tests\casos, que es la que se usa por defecto.
 #>
 param(
     [string]$Solo,
     [switch]$SegundaPasada,
-    [string]$ArchivoClave
+    [string]$ArchivoClave,
+    [string]$Casos
 )
 
 $ErrorActionPreference = 'Stop'
 $raiz = Split-Path $PSScriptRoot -Parent
+if (-not $Casos) { $Casos = Join-Path $PSScriptRoot 'casos' }
 
-$clave = if ($ArchivoClave) { (Get-Content $ArchivoClave -Raw).Trim() } else { $env:TRANSFORMS_API_KEY }
-if (-not $clave) { throw 'Falta la clave: definí TRANSFORMS_API_KEY o pasá -ArchivoClave.' }
+$clave = if ($ArchivoClave) { (Get-Content $ArchivoClave -Raw).Trim() } else {
+    $guardada = (Get-ItemProperty HKCU:\Environment -Name TRANSFORMS_API_KEY -ErrorAction SilentlyContinue).TRANSFORMS_API_KEY
+    if ($guardada) { $guardada } else { $env:TRANSFORMS_API_KEY }
+}
+if (-not $clave) { throw 'Falta la clave: guardá TRANSFORMS_API_KEY o pasá -ArchivoClave.' }
 
 function Leer-Ini([string]$ruta) {
     $ini = @{}; $seccion = $null
@@ -35,46 +44,89 @@ function Leer-Ini([string]$ruta) {
     $ini
 }
 
+# La misma fusión que LeerTransforms (lib\configuracion.ahk): config.local.ini pisa clave por clave y agrega secciones.
 $ini = Leer-Ini (Join-Path $raiz 'config.ini')
+$rutaLocal = Join-Path $raiz 'config.local.ini'
+if (Test-Path $rutaLocal) {
+    $local = Leer-Ini $rutaLocal
+    foreach ($s in $local.Keys) {
+        if (-not $ini.ContainsKey($s)) { $ini[$s] = @{} }
+        foreach ($k in $local[$s].Keys) { $ini[$s][$k] = $local[$s][$k] }
+    }
+}
 $comun = Get-Content (Join-Path $raiz 'prompts\_comun.md') -Raw -Encoding utf8
 
+function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
+    if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }
+    if ($admitidos -cnotcontains $cfg[$nombre]) { throw "Valor no válido en la configuración: $nombre=$($cfg[$nombre]) (se admite $($admitidos -join ', '))." }
+    $cfg[$nombre]
+}
+
+# Pedido de cada proveedor. Es el que arma lib\proveedores.ahk: un cambio en el cuerpo o en los encabezados va en los dos.
+function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
+    switch (Valor-De $cfg 'provider' @('anthropic')) {
+        'anthropic' {
+            $thinking = Valor-De $cfg 'thinking' @('auto', 'adaptive', 'between_tools', 'disabled')
+            $fallbacks = Valor-De $cfg 'fallbacks' @('default', 'off')
+            $cuerpo = @{
+                model         = $cfg.model
+                max_tokens    = [int]$cfg.max_tokens
+                output_config = @{ effort = $cfg.effort }
+                system        = @(@{ type = 'text'; text = $sistema; cache_control = @{ type = 'ephemeral' } })
+                messages      = @(@{ role = 'user'; content = $texto })
+            }
+            if ($thinking -ne 'auto') { $cuerpo.thinking = @{ type = $thinking } }
+            $encabezados = @{ 'x-api-key' = $clave; 'anthropic-version' = '2026-10-21' }
+            if ($fallbacks -eq 'default') {
+                $cuerpo.fallbacks = 'default'
+                $encabezados['anthropic-beta'] = 'server-side-fallback-2026-07-01'
+            }
+            @{ Uri = 'https://api.anthropic.com/v1/messages'; Encabezados = $encabezados; Cuerpo = $cuerpo }
+        }
+    }
+}
+
+function Leer-Respuesta([hashtable]$cfg, $r) {
+    switch ($cfg.provider) {
+        'anthropic' {
+            [pscustomobject]@{
+                Texto     = (($r.content | Where-Object type -eq 'text').text -join '')
+                Stop      = $r.stop_reason
+                CacheLee  = $r.usage.cache_read_input_tokens
+                CacheGrab = $r.usage.cache_creation_input_tokens
+                Entrada   = $r.usage.input_tokens
+                Salida    = $r.usage.output_tokens
+            }
+        }
+    }
+}
+
 function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
-    $cuerpo = @{
-        model         = $cfg.model
-        max_tokens    = [int]$cfg.max_tokens
-        thinking      = @{ type = 'between_tools' }
-        output_config = @{ effort = $cfg.effort }
-        fallbacks     = 'default'
-        system      = @(@{ type = 'text'; text = $sistema; cache_control = @{ type = 'ephemeral' } })
-        messages      = @(@{ role = 'user'; content = $texto })
-    } | ConvertTo-Json -Depth 10
-    $encabezados = @{ 'x-api-key' = $clave; 'anthropic-version' = '2026-10-21'; 'anthropic-beta' = 'server-side-fallback-2026-07-01' }
+    $pedido = Armar-Pedido $cfg $sistema $texto
+    $cuerpo = $pedido.Cuerpo | ConvertTo-Json -Depth 10
     $reloj = [Diagnostics.Stopwatch]::StartNew()
-    $r = Invoke-RestMethod -Method Post -Uri 'https://api.anthropic.com/v1/messages' -Headers $encabezados `
+    $r = Invoke-RestMethod -Method Post -Uri $pedido.Uri -Headers $pedido.Encabezados `
         -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec ([int]$cfg.timeout_s)
     $reloj.Stop()
-    [pscustomobject]@{
-        Texto     = (($r.content | Where-Object type -eq 'text').text -join '')
-        Stop      = $r.stop_reason
-        Ms        = $reloj.ElapsedMilliseconds
-        CacheLee  = $r.usage.cache_read_input_tokens
-        CacheGrab = $r.usage.cache_creation_input_tokens
-        Entrada   = $r.usage.input_tokens
-        Salida    = $r.usage.output_tokens
-    }
+    $respuesta = Leer-Respuesta $cfg $r
+    $respuesta | Add-Member Ms $reloj.ElapsedMilliseconds
+    $respuesta
 }
 
 $resumen = foreach ($nombre in $ini.Keys | Where-Object { $_ -ne 'general' }) {
     $cfg = $ini.general.Clone(); foreach ($k in $ini[$nombre].Keys) { $cfg[$k] = $ini[$nombre][$k] }
     $prompt = [IO.Path]::GetFileNameWithoutExtension($cfg.prompt)
     if ($Solo -and $prompt -ne $Solo) { continue }
+    $carpetaCasos = Join-Path $Casos $prompt
+    if (-not (Test-Path $carpetaCasos)) { continue }
     $sistema = $comun.TrimEnd() + "`n`n" + (Get-Content (Join-Path $raiz "prompts\$($cfg.prompt)") -Raw -Encoding utf8).Trim()
     $salidas = Join-Path $PSScriptRoot "salidas\$prompt"
     New-Item -ItemType Directory -Force $salidas | Out-Null
-    foreach ($caso in Get-ChildItem (Join-Path $PSScriptRoot "casos\$prompt") -Filter *.txt) {
+    foreach ($caso in Get-ChildItem $carpetaCasos -Filter *.txt) {
         $r = Invocar $cfg $sistema (Get-Content $caso.FullName -Raw -Encoding utf8)
         Set-Content (Join-Path $salidas $caso.Name) $r.Texto -Encoding utf8 -NoNewline
-        $fila = [ordered]@{ Prompt = $prompt; Caso = $caso.BaseName; Stop = $r.Stop; Ms = $r.Ms; CacheLee = $r.CacheLee; CacheGrab = $r.CacheGrab; Entrada = $r.Entrada; Salida = $r.Salida }
+        $fila = [ordered]@{ Prompt = $prompt; Caso = $caso.BaseName; Modelo = $cfg.model; Effort = $cfg.effort; Thinking = $cfg.thinking
+            Stop = $r.Stop; Ms = $r.Ms; CacheLee = $r.CacheLee; CacheGrab = $r.CacheGrab; Entrada = $r.Entrada; Salida = $r.Salida }
         if ($SegundaPasada) {
             $r2 = Invocar $cfg $sistema $r.Texto
             Set-Content (Join-Path $salidas ($caso.BaseName + '.2.txt')) $r2.Texto -Encoding utf8 -NoNewline
@@ -83,4 +135,4 @@ $resumen = foreach ($nombre in $ini.Keys | Where-Object { $_ -ne 'general' }) {
         [pscustomobject]$fila
     }
 }
-$resumen | Format-Table -AutoSize | Out-String -Width 200
+$resumen | Format-Table -AutoSize | Out-String -Width 250

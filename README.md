@@ -19,23 +19,87 @@ Script de AutoHotkey v2 que queda residente en la bandeja. Seleccionás texto en
 
 - Mientras espera la respuesta muestra un aviso junto al mouse; Esc cancela el pedido. Atiende un pedido a la vez.
 - Ctrl+Z en la app deshace el reemplazo. El portapapeles vuelve a su contenido anterior después de pegar.
-- Si no hay texto seleccionado, falta la clave, la API devuelve un error o se agota el tiempo, avisa y no toca el texto.
+- Si no hay texto seleccionado, falta la clave, la configuración tiene un valor que no admite, la API devuelve un error o se agota el tiempo, avisa y no toca el texto.
 - Si cambiás de ventana antes de que llegue la respuesta, el resultado queda en el portapapeles en lugar de pegarse.
+- La clave se lee en cada atajo, primero del valor guardado de `TRANSFORMS_API_KEY` y después del entorno con el que arrancó el script: una clave nueva vale desde el atajo siguiente, sin Recargar.
+
+## Configuración
+
+`config.ini` es el archivo versionado: lo actualiza `git pull`. Los cambios propios van en `config.local.ini`, en la misma carpeta, que git ignora (igual que los backups `*.backup-*`). Al cargar, cada sección de `config.ini` se combina con la del mismo nombre de `config.local.ini`, que gana clave por clave sin reemplazar la sección entera; una sección que solo existe en el local se agrega, así que un transform propio funciona. Después cada transform toma los valores de `[general]` que no define él mismo. Por ejemplo, este `config.local.ini` usa Opus en todos los transforms salvo en `agente`, que razona menos, y cambia el aviso de `pulir`:
+
+```ini
+[general]
+model=claude-opus-5-5
+
+[agente]
+effort=low
+
+[pulir]
+label=Corrigiendo
+```
+
+Claves de `[general]`, que cualquier transform puede pisar:
+
+| Clave | Valores | Qué manda |
+|---|---|---|
+| `config_format` | número | No se manda. Es la versión del formato de la configuración; la guía de Agentic Manager escribe `config.local.ini` solo si es 2 o mayor. |
+| `provider` | `anthropic` | A qué API va el pedido. |
+| `model` | el `id` del modelo | `model`. transforms no conoce modelos: manda el que diga la configuración. |
+| `effort` | `low`, `medium`, `high`… | `output_config.effort`. |
+| `thinking` | `auto`, `adaptive`, `between_tools` o `disabled` | `auto` no manda el campo; los demás mandan `thinking: {type: "<valor>"}`. |
+| `fallbacks` | `default` u `off` | `default` manda `fallbacks: "default"` con el encabezado `anthropic-beta` de esa función; `off` no manda ninguno de los dos. |
+| `max_tokens` | número | `max_tokens`. Lo que el modelo razona cuenta dentro de este límite. |
+| `timeout_s` | segundos | Cuánto espera la respuesta antes de cancelar. |
+
+Con un valor de `provider`, `thinking` o `fallbacks` que no está en la lista, el atajo avisa nombrando la clave y el valor y no envía nada. Si la API rechaza la combinación de modelo y valores, el atajo muestra su mensaje.
+
+La guía "Corregir y transformar texto con transforms" de Agentic Manager deja elegir el modelo y el nivel de razonamiento, y escribe la elección en `[general]` de `config.local.ini`: cambia los valores generales, y un transform con valores propios en esas claves los conserva. Los niveles se traducen así (límites iniciales, que se ajustan con pedidos reales):
+
+| Nivel | `effort` | `max_tokens` | `timeout_s` |
+|---|---|---|---|
+| Sin razonar | `medium`, con `thinking` en `disabled` o `between_tools` | 8000 | 60 |
+| Bajo | `low` | 8000 | 60 |
+| Medio | `medium` | 8000 | 60 |
+| Alto | `high` | 16000 | 120 |
+
+Un nivel alto tarda más y, en un texto largo, puede cortarse por `max_tokens`; en ese caso el atajo avisa y no toca el texto.
 
 ## Cambiar un transform
 
 - `prompts/_comun.md` tiene las reglas compartidas: fidelidad, literales, nombres y vocabulario técnico. Cada pedido manda `_comun.md` seguido del prompt del transform.
-- `config.ini` define por transform el atajo, el prompt y el aviso de espera, y puede pisar `model`, `effort` y `max_tokens` de `[general]`.
+- Cada sección de transform define el atajo (`hotkey`), el prompt y el aviso de espera (`label`), y puede pisar cualquier clave de `[general]`. Para cambiar uno sin editar `config.ini`, poné la sección con las claves que cambian en `config.local.ini`.
 - Después de editar, elegí "Recargar" en el menú del ícono de la bandeja.
 
 ## Probar los prompts
 
-`tests/probar.ps1` corre los casos de `tests/casos/<prompt>/` contra la API con el mismo pedido que arma el script y guarda cada salida en `tests/salidas/<prompt>/`, que git ignora. Cada caso se llama por la trampa que cubre, por ejemplo `03-planificar-sin-push.txt`.
+`tests/probar.ps1` corre los casos de `tests/casos/<prompt>/` contra la API con el mismo pedido que arma el script (`config.ini` fusionado con `config.local.ini`) y guarda cada salida en `tests/salidas/<prompt>/`, que git ignora. Cada caso se llama por la trampa que cubre, por ejemplo `03-planificar-sin-push.txt`. Lee la clave como el script: el valor guardado de `TRANSFORMS_API_KEY` y, si no hay, el del entorno de la consola; `-ArchivoClave` la toma de un archivo.
 
 ```powershell
 .\tests\probar.ps1                               # todos los prompts
 .\tests\probar.ps1 -Solo pulir-espanol            # un prompt
 .\tests\probar.ps1 -Solo pedido-agente -SegundaPasada   # además reaplica el prompt sobre su salida
+.\tests\probar.ps1 -Solo pulir-espanol -Casos C:\otros-casos   # casos de otra carpeta, con una subcarpeta por prompt
 ```
 
-La segunda pasada debería cambiar poco o nada. La tabla final muestra latencia, tokens y lectura de caché por caso.
+La segunda pasada debería cambiar poco o nada. La tabla final muestra modelo, `effort`, `thinking`, motivo de fin, latencia, tokens y lectura de caché por caso.
+
+## Ver el pedido sin enviarlo
+
+`tests/pedido-sin-red.ahk` escribe el pedido que mandaría el atajo de un transform (URL, encabezados y cuerpo) sin enviarlo y sin la clave, que aparece como `<clave>`. Usa la misma carga de configuración y el mismo armado que `transforms.ahk`, no registra atajos y no toca una instancia en ejecución.
+
+```powershell
+$ahk = "$env:LOCALAPPDATA\Programs\AutoHotkey\v2\AutoHotkey64.exe"   # o donde esté instalado AutoHotkey v2
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+& $ahk tests\pedido-sin-red.ahk pulir | Out-String                   # el pedido de [pulir] con un texto de ejemplo
+& $ahk tests\pedido-sin-red.ahk agente "texto seleccionado" | Out-String
+```
+
+Sale 0 con el pedido, 2 si el transform no existe y 3 si la configuración no permite armarlo (el motivo va a stderr).
+
+## Pruebas del repositorio
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\correr-pruebas.ps1
+```
+
+Corre todas las pruebas sin red y sin pedidos a la API, y sale 1 si alguna falla: la entrada sin red sobre configuraciones de prueba, la lectura de respuestas, el pedido de `probar.ps1` y el recorrido de cada atajo con `transforms.ahk` entero y el transporte sustituido, comparado con el commit `11646f1`. Necesita AutoHotkey v2, la sesión de escritorio (crea una ventana, le da el foco, usa el portapapeles y manda teclas: no uses el teclado ni el mouse mientras corre), ninguna instancia de transforms abierta y ningún `config.local.ini` en el checkout. Escribe claves de prueba en `TRANSFORMS_API_KEY` y al terminar la deja como estaba.
