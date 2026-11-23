@@ -21,6 +21,15 @@ Pedir(cfg, clave, texto) {
     pedido := proveedor.Pedido(cfg, clave, texto)
     timeoutMs := Integer(cfg["timeout_s"]) * 1000
 
+    ; Inmediatamente antes de enviar: la clave tiene que ser del proveedor configurado, para que una edición a mano de
+    ; provider no la mande al servidor de otro.
+    deClave := ProveedorDeClave(clave)
+    if !IsObject(deClave)
+        throw Error("La clave de TRANSFORMS_API_KEY no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-); no se envió nada.")
+    if deClave != proveedor
+        throw Error("La clave de TRANSFORMS_API_KEY es de " deClave.Nombre " y la configuración dice provider=" cfg["provider"]
+            " (" proveedor.Nombre "); no se envió nada. Volvé a correr la guía de transforms con la clave del proveedor que querés usar.")
+
     ; El pedido es asíncrono para que Esc pueda cortarlo.
     try {
         if !IsObject(Http)
@@ -64,7 +73,7 @@ Pedir(cfg, clave, texto) {
 
 ; Devuelve la clase del proveedor que nombra provider.
 ProveedorConfigurado(cfg) {
-    static proveedores := Map("anthropic", Anthropic)
+    static proveedores := Map("anthropic", Anthropic, "openai", OpenAI)
     nombre := ValorDe(cfg, "provider")
     if !proveedores.Has(nombre)
         throw ValorInvalido("provider", nombre, proveedores)

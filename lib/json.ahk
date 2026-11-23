@@ -1,8 +1,10 @@
-; JSON mínimo para hablar con la API de Claude, porque AutoHotkey v2 no trae uno.
-; Json.Dump serializa Map, Array, números y strings; un número leído de config.ini es String y sale entre comillas,
-; así que convertilo con Integer() antes. Json.Load devuelve Map, Array, String y números, true/false como 1/0 y null como "".
+; JSON mínimo para hablar con la API del proveedor, porque AutoHotkey v2 no trae uno.
+; Json.Dump serializa Map, Array, números, strings y Json.Falso; un número leído de config.ini es String y sale entre
+; comillas, así que convertilo con Integer() antes. AutoHotkey no tiene booleanos (false es 0): para escribir false se
+; usa Json.Falso. Json.Load devuelve Map, Array, String y números, true/false como 1/0 y null como "".
 class Json {
     static Escapes := Map('"', '"', "\", "\", "/", "/", "b", "`b", "f", "`f", "n", "`n", "r", "`r", "t", "`t")
+    static Falso := {}
 
     static Dump(v) {
         if v is Map {
@@ -19,6 +21,8 @@ class Json {
         }
         if v is Number
             return String(v)
+        if IsObject(v) && v == Json.Falso
+            return "false"
         return Json.Quote(v)
     }
 

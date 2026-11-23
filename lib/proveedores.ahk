@@ -1,9 +1,22 @@
 ; Lo propio de cada proveedor: adónde va el pedido, con qué encabezados y cuerpo, y cómo se lee la respuesta.
-; tests\probar.ps1 arma el mismo pedido para probar los prompts: un cambio en el cuerpo o en los encabezados va en los dos.
-; Cada clase expone Pedido(cfg, clave, texto), que devuelve {url, encabezados, cuerpo}, y Texto(estado, respuesta),
+; tests\probar.ps1 arma el mismo pedido y lee la misma respuesta para probar los prompts: un cambio en el cuerpo, en los
+; encabezados o en la lectura de la respuesta va en los dos.
+; Cada clase expone Nombre, Pedido(cfg, clave, texto), que devuelve {url, encabezados, cuerpo}, y Texto(estado, respuesta),
 ; que devuelve el texto para pegar o lanza un Error con el motivo.
 
+; Regla del comienzo de la clave, la misma que aplica la guía de Agentic Manager: sk-ant- es de Anthropic; si no, sk- es
+; de OpenAI, salvo sk-or-, que es de OpenRouter. Devuelve la clase del proveedor, o "" si la clave no es de ninguno.
+; Ninguno de los dos documenta con qué empiezan sus claves: es la convención observada.
+ProveedorDeClave(clave) {
+    if SubStr(clave, 1, 7) == "sk-ant-"
+        return Anthropic
+    if SubStr(clave, 1, 3) == "sk-" && SubStr(clave, 1, 6) !== "sk-or-"
+        return OpenAI
+    return ""
+}
+
 class Anthropic {
+    static Nombre := "Anthropic"
     static Url := "https://api.anthropic.com/v1/messages"
     static Version := "2026-10-21"
     static Beta := "server-side-fallback-2026-07-01"
@@ -46,5 +59,81 @@ class Anthropic {
         if Trim(resultado, " `t`r`n") = ""
             throw Error("La respuesta llegó vacía; el texto quedó como estaba.")
         return resultado
+    }
+}
+
+; API Responses de OpenAI. Todo lo que transforms supone de ella está en esta clase: sale de la documentación
+; (developers.openai.com, leída el 2026-11-23) y no se probó con una clave. Si la calibración muestra otra cosa, se
+; corrige acá y en el bloque de OpenAI de tests\probar.ps1.
+class OpenAI {
+    static Nombre := "OpenAI"
+    static Url := "https://api.openai.com/v1/responses"
+    ; Un 429 con este error.type o con uno de estos error.code es falta de crédito o límite de gasto: reintentar no sirve.
+    static TipoSinCredito := "insufficient_quota"
+    static CodigosSinCredito := ["credit_balance_exhausted", "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded", "organization_usage_limit_exceeded"]
+    ; Fase de los mensajes de comentario intermedio, que no son la respuesta final (inferido del esquema).
+    static FaseComentario := "commentary"
+
+    ; max_output_tokens incluye el razonamiento. store: false evita que OpenAI guarde la respuesta (por defecto, 30 días).
+    ; thinking y fallbacks no se usan.
+    static Pedido(cfg, clave, texto) {
+        cuerpo := Map(
+            "model", cfg["model"],
+            "instructions", cfg["sistema"],
+            "input", texto,
+            "reasoning", Map("effort", cfg["effort"]),
+            "max_output_tokens", Integer(cfg["max_tokens"]),
+            "store", Json.Falso)
+        encabezados := [["Content-Type", "application/json"], ["Authorization", "Bearer " clave]]
+        return {url: this.Url, encabezados: encabezados, cuerpo: cuerpo}
+    }
+
+    ; Solo se pega una respuesta con status "completed". El texto es la concatenación de las partes output_text de los
+    ; items message que no son comentario; no siempre está en output[0].content[0]. Una parte refusal es un rechazo.
+    static Texto(estado, respuesta) {
+        fallaApi := respuesta.Get("error", "")
+        if !(fallaApi is Map)
+            fallaApi := Map()
+        detalle := fallaApi.Get("message", "")
+        if estado != 200 {
+            if estado = 429 && this.SinCredito(fallaApi)
+                throw Error("OpenAI: la clave no tiene crédito o llegó a su límite de gasto (429). Cargalo o subí el límite en platform.openai.com.")
+            if estado = 429
+                throw Error("OpenAI pide esperar un momento: límite de pedidos por minuto (429); probá en un rato.")
+            throw Error("OpenAI: " MotivoHttp(estado) (detalle != "" ? ": " detalle : ""))
+        }
+        status := respuesta.Get("status", "")
+        if status = "incomplete" {
+            detalles := respuesta.Get("incomplete_details", "")
+            motivo := detalles is Map ? detalles.Get("reason", "") : ""
+            throw Error("La respuesta quedó incompleta" (motivo != "" ? " (" motivo ")" : "") "; el texto quedó como estaba.")
+        }
+        if status != "completed"
+            throw Error("OpenAI no completó la respuesta (status " status (detalle != "" ? ": " detalle : "") "); el texto quedó como estaba.")
+        resultado := ""
+        rechazo := false
+        for item in respuesta.Get("output", [])
+            if item is Map && item.Get("type", "") = "message" && item.Get("phase", "") != this.FaseComentario
+                for parte in item.Get("content", [])
+                    if parte is Map
+                        switch parte.Get("type", "") {
+                            case "output_text": resultado .= parte.Get("text", "")
+                            case "refusal": rechazo := true
+                        }
+        if rechazo
+            throw Error("OpenAI no procesó el texto (refusal); quedó como estaba.")
+        if Trim(resultado, " `t`r`n") = ""
+            throw Error("La respuesta llegó vacía; el texto quedó como estaba.")
+        return resultado
+    }
+
+    static SinCredito(fallaApi) {
+        if fallaApi.Get("type", "") == this.TipoSinCredito
+            return true
+        for codigo in this.CodigosSinCredito
+            if fallaApi.Get("code", "") == codigo
+                return true
+        return false
     }
 }

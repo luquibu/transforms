@@ -293,9 +293,12 @@ function Afirmar-IgualSinRed($envio, [string]$transform, [string]$claveEsperada,
     $hash = Sha256 $claveEsperada
     $normalizados = foreach ($e in $envio.encabezados) {
         $v = $e[1]
-        if ($e[0] -eq 'x-api-key' -or $e[0] -eq 'Authorization') {
-            Afirmar ($v -ceq "sha256:$hash" -or $v -ceq "Bearer sha256:$hash") "el encabezado $($e[0]) de [$transform] no es el de la clave esperada"
-            $v = $v -creplace "sha256:$hash", '<clave>'
+        if ($e[0] -eq 'x-api-key') {
+            Afirmar ($v -ceq "sha256:$hash") "x-api-key de [$transform] no es la clave esperada"
+            $v = '<clave>'
+        } elseif ($e[0] -eq 'Authorization') {
+            Afirmar ($v -ceq "Bearer sha256:$hash") "Authorization de [$transform] no es 'Bearer ' seguido de la clave esperada"
+            $v = 'Bearer <clave>'
         }
         "$($e[0]): $v"
     }
@@ -411,6 +414,38 @@ try {
         Igual '' $p.Salida 'salida'
     }
 
+    Prueba 'sin red: provider=openai da la URL, el cuerpo y los encabezados de Responses para cada effort' {
+        foreach ($effort in 'none', 'low', 'medium', 'high') {
+            $dir = Nueva-Raiz "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=$effort`r`nmax_tokens=16000`r`n"
+            $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
+            Igual 0 $p.Codigo "codigo con effort=$effort ($($p.Errores))"
+            Igual 'https://api.openai.com/v1/responses' $p.Url 'URL'
+            Igual 'Content-Type: application/json | Authorization: Bearer <clave>' (($p.Encabezados | ForEach-Object { $_ -join ': ' }) -join ' | ') 'encabezados'
+            $c = $p.Cuerpo | ConvertFrom-Json
+            Igual 'input,instructions,max_output_tokens,model,reasoning,store' (($c.PSObject.Properties.Name | Sort-Object) -join ',') 'campos del cuerpo'
+            Igual 'gpt-prueba' $c.model 'model'
+            Igual $effort $c.reasoning.effort 'reasoning.effort'
+            Igual 16000 $c.max_output_tokens 'max_output_tokens'
+            Igual 'Texto de prueba.' $c.input 'input'
+            $promptPulir = (Get-Content (Join-Path $raiz 'prompts\pulir-espanol.md') -Raw -Encoding UTF8).Trim()
+            Afirmar ($c.instructions.EndsWith($promptPulir)) 'instructions no es el prompt del transform'
+            Afirmar ($p.Cuerpo.Contains('"store":false')) 'store no va como false de JSON'
+        }
+    }
+
+    Prueba 'sin red: con provider=openai thinking y fallbacks no cambian el pedido' {
+        $base = $null
+        foreach ($thinking in 'auto', 'adaptive', 'between_tools', 'disabled') {
+            foreach ($fallbacks in 'default', 'off') {
+                $dir = Nueva-Raiz "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`nthinking=$thinking`r`nfallbacks=$fallbacks`r`n"
+                $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
+                Igual 0 $p.Codigo "codigo con thinking=$thinking fallbacks=$fallbacks ($($p.Errores))"
+                $todo = $p.Salida
+                if ($null -eq $base) { $base = $todo } else { Igual $base $todo "pedido con thinking=$thinking fallbacks=$fallbacks" }
+            }
+        }
+    }
+
     # --- Respuestas ----------------------------------------------------------------------------------------------
 
     $cfgAnthropic = @{ provider = 'anthropic'; model = 'modelo-prueba'; effort = 'medium'; thinking = 'adaptive'; fallbacks = 'default'; max_tokens = '8000'; timeout_s = '60' }
@@ -448,6 +483,62 @@ try {
         Afirmar ($r['refusal'].error -match 'refusal') "motivo de refusal: $($r['refusal'].error)"
     }
 
+    $cfgOpenAI = @{ provider = 'openai'; model = 'gpt-prueba'; effort = 'low'; thinking = 'auto'; fallbacks = 'off'; max_tokens = '8000'; timeout_s = '60' }
+    function Mensaje([string[]]$textos, [string]$fase) {
+        $m = @{ type = 'message'; role = 'assistant'; content = @($textos | ForEach-Object { @{ type = 'output_text'; text = $_ } }) }
+        if ($fase) { $m.phase = $fase }
+        $m
+    }
+
+    Prueba 'respuestas de OpenAI: el texto sale solo de los mensajes finales y completos' {
+        $casos = @(
+            @{ nombre = 'dos partes'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(Mensaje @('Hola', ' mundo')) } },
+            @{ nombre = 'razonamiento'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(
+                @{ type = 'reasoning'; summary = @(@{ type = 'summary_text'; text = 'pienso' }) }, (Mensaje @('Solo esto'))) } },
+            @{ nombre = 'comentario'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(
+                (Mensaje @('Voy a corregirlo.') 'commentary'), (Mensaje @('Texto final') 'final_answer')) } },
+            @{ nombre = 'sin fase'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(Mensaje @('Sin fase')) } },
+            @{ nombre = 'incompleta con texto'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'incomplete'; incomplete_details = @{ reason = 'max_output_tokens' }; output = @(Mensaje @('cortad')) } },
+            @{ nombre = 'incompleta sin texto'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'incomplete'; incomplete_details = @{ reason = 'max_output_tokens' }; output = @(
+                @{ type = 'reasoning'; summary = @() }) } },
+            @{ nombre = 'refusal'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(
+                @{ type = 'message'; role = 'assistant'; content = @(@{ type = 'refusal'; refusal = 'No puedo.' }) }) } },
+            @{ nombre = 'failed'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'failed'; error = @{ code = 'server_error'; message = 'Fallo interno.' }; output = @() } },
+            @{ nombre = 'sin texto'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(@{ type = 'reasoning'; summary = @() }) } }
+        )
+        $r = Correr-Respuestas $casos
+        Igual 'Hola mundo' $r['dos partes'].texto 'dos partes output_text'
+        Igual 'Solo esto' $r['razonamiento'].texto 'item de razonamiento antes del mensaje'
+        Igual 'Texto final' $r['comentario'].texto 'comentario y respuesta final'
+        Igual 'Sin fase' $r['sin fase'].texto 'mensaje sin fase'
+        foreach ($n in 'incompleta con texto', 'incompleta sin texto', 'refusal', 'failed', 'sin texto') {
+            Afirmar ($null -eq $r[$n].texto) "la respuesta '$n' produjo texto para pegar"
+            Afirmar ($r[$n].error) "la respuesta '$n' no dio un motivo"
+        }
+        Afirmar ($r['incompleta con texto'].error -match 'max_output_tokens') "motivo de incomplete: $($r['incompleta con texto'].error)"
+        Afirmar ($r['refusal'].error -match 'refusal') "motivo de refusal: $($r['refusal'].error)"
+        Afirmar ($r['failed'].error -match 'failed') "motivo de failed: $($r['failed'].error)"
+    }
+
+    Prueba 'respuestas de OpenAI: 401, 429 por falta de credito y 429 por ritmo tienen cada uno su aviso' {
+        $cobro = @(@{ nombre = 'tipo insufficient_quota'; error = @{ type = 'insufficient_quota'; code = 'insufficient_quota'; message = 'x' } })
+        foreach ($codigo in 'credit_balance_exhausted', 'project_spend_limit_exceeded', 'organization_spend_limit_exceeded', 'organization_usage_limit_exceeded') {
+            $cobro += @{ nombre = "codigo $codigo"; error = @{ type = 'invalid_request_error'; code = $codigo; message = 'x' } }
+        }
+        $casos = @(
+            @{ nombre = '401'; cfg = $cfgOpenAI; estado = 401; cuerpo = @{ error = @{ type = 'invalid_request_error'; code = 'invalid_api_key'; message = 'Incorrect API key provided.' } } },
+            @{ nombre = 'ritmo'; cfg = $cfgOpenAI; estado = 429; cuerpo = @{ error = @{ type = 'requests'; code = 'rate_limit_exceeded'; message = 'Rate limit reached.' } } }
+        ) + @($cobro | ForEach-Object { @{ nombre = $_.nombre; cfg = $cfgOpenAI; estado = 429; cuerpo = @{ error = $_.error } } })
+        $r = Correr-Respuestas $casos
+        $avisoCobro = $r['tipo insufficient_quota'].error
+        foreach ($c in $cobro) { Igual $avisoCobro $r[$c.nombre].error "aviso de $($c.nombre)" }
+        Afirmar ($r['401'].error -match '401') "aviso de 401: $($r['401'].error)"
+        Afirmar ($r['ritmo'].error -match '429') "aviso de 429 por ritmo: $($r['ritmo'].error)"
+        Afirmar ($avisoCobro -match '429' -and $avisoCobro -match 'platform\.openai\.com') "aviso de 429 por credito: $avisoCobro"
+        Afirmar ((@($r['401'].error, $r['ritmo'].error, $avisoCobro) | Sort-Object -Unique).Count -eq 3) 'los tres avisos tienen que ser distintos'
+        foreach ($n in $r.Keys) { Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar" }
+    }
+
     # --- tests\probar.ps1 ----------------------------------------------------------------------------------------
 
     # Sustituto de Invoke-RestMethod, definido en el ambito que llama a probar.ps1: guarda el pedido (con la clave
@@ -457,13 +548,22 @@ try {
         param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec)
         $encabezados = @{}
         foreach ($n in $Headers.Keys) {
-            if ($n -eq 'x-api-key' -or $n -eq 'Authorization') { $encabezados[$n] = 'sha256:' + (Sha256 ($Headers[$n] -replace '^Bearer ', '')) }
-            else { $encabezados[$n] = $Headers[$n] }
+            $v = $Headers[$n]
+            if ($n -eq 'x-api-key') { $v = 'sha256:' + (Sha256 $v) }
+            elseif ($n -eq 'Authorization') {
+                if ($v.StartsWith('Bearer ', [StringComparison]::Ordinal)) { $v = 'Bearer sha256:' + (Sha256 $v.Substring(7)) } else { $v = 'sha256:' + (Sha256 $v) }
+            }
+            $encabezados[$n] = $v
         }
         $capturasDePrueba.Add([pscustomobject]@{ Uri = $Uri; Encabezados = $encabezados; ContentType = $ContentType
             Cuerpo = [Text.Encoding]::UTF8.GetString($Body) })
-        [pscustomobject]@{ content = @([pscustomobject]@{ type = 'text'; text = 'salida de prueba' }); stop_reason = 'end_turn'
-            usage = [pscustomobject]@{ input_tokens = 10; output_tokens = 5; cache_read_input_tokens = 0; cache_creation_input_tokens = 0 } }
+        if ($Uri -like 'https://api.openai.com/*') {
+            [pscustomobject]@{ status = 'completed'; output = @([pscustomobject]@{ type = 'message'; content = @([pscustomobject]@{ type = 'output_text'; text = 'salida de prueba' }) })
+                usage = [pscustomobject]@{ input_tokens = 10; output_tokens = 5; input_tokens_details = [pscustomobject]@{ cached_tokens = 0 } } }
+        } else {
+            [pscustomobject]@{ content = @([pscustomobject]@{ type = 'text'; text = 'salida de prueba' }); stop_reason = 'end_turn'
+                usage = [pscustomobject]@{ input_tokens = 10; output_tokens = 5; cache_read_input_tokens = 0; cache_creation_input_tokens = 0 } }
+        }
     }
 
     $casosCorto = Join-Path $temporal 'casos-corto'
@@ -482,9 +582,8 @@ try {
         $obtenidos = @{}
         foreach ($n in $captura.Encabezados.Keys) { if ($quitarEncabezados -notcontains $n) { $obtenidos[$n] = $captura.Encabezados[$n] } }
         Igual (Canonico $esperados) (Canonico $obtenidos) 'encabezados'
-        $claveEnviada = $captura.Encabezados['x-api-key']
-        if (-not $claveEnviada) { $claveEnviada = $captura.Encabezados['Authorization'] }
-        Igual ('sha256:' + (Sha256 $clave)) $claveEnviada 'SHA256 de la clave enviada'
+        if ($captura.Encabezados.ContainsKey('Authorization')) { Igual ('Bearer sha256:' + (Sha256 $clave)) $captura.Encabezados['Authorization'] 'Authorization' }
+        else { Igual ('sha256:' + (Sha256 $clave)) $captura.Encabezados['x-api-key'] 'SHA256 de x-api-key' }
     }
 
     Prueba 'probar.ps1: cada combinacion de thinking y fallbacks arma el pedido de la entrada sin red' {
@@ -515,6 +614,47 @@ try {
             & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
             Igual ('sha256:' + (Sha256 $claveA)) $capturasDePrueba[0].Encabezados['x-api-key'] 'SHA256 de x-api-key'
         } finally { $env:TRANSFORMS_API_KEY = $envOriginal }
+    }
+
+    $claveO = Nuevo-Centinela 'openai'
+    Prueba 'probar.ps1: con provider=openai arma el pedido de la entrada sin red' {
+        try {
+            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"; $script:creoLocal = $true
+            Poner-Clave $claveO
+            $capturasDePrueba.Clear()
+            & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+            Igual 1 $capturasDePrueba.Count 'envios'
+            Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('instructions', 'input') @('Authorization', 'Content-Type') $claveO
+            Igual $textoCorto (($capturasDePrueba[0].Cuerpo | ConvertFrom-Json).input) 'texto del caso'
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Con -ArchivoClave el archivo lleva solo el comienzo que define a cada proveedor (sk-ant-, sk-) o un texto sin
+    # forma de clave: alcanza para la regla y no se guarda en disco nada parecido a una clave.
+    Prueba 'probar.ps1: guarda de proveedor, sin envios con la clave del registro ni con -ArchivoClave' {
+        $archivo = Join-Path $temporal 'clave.txt'
+        $casosGuarda = @(
+            @{ Que = 'clave de Anthropic con provider=openai'; Provider = 'openai'; Registro = $claveA; Archivo = 'sk-ant-' },
+            @{ Que = 'clave de OpenAI con provider=anthropic'; Provider = 'anthropic'; Registro = $claveO; Archivo = 'sk-' },
+            @{ Que = 'clave de forma desconocida'; Provider = 'anthropic'; Registro = (Nuevo-Centinela 'desconocida'); Archivo = 'sin-forma-de-clave' }
+        )
+        try {
+            foreach ($c in $casosGuarda) {
+                Escribir-LocalDelCheckout "[general]`r`nprovider=$($c.Provider)`r`nmodel=modelo-prueba`r`n"; $script:creoLocal = $true
+                Poner-Clave $c.Registro
+                $capturasDePrueba.Clear()
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                Igual 0 $capturasDePrueba.Count "envios con $($c.Que) del registro"
+                Afirmar $fallo "probar.ps1 no fallo con $($c.Que) del registro"
+                [IO.File]::WriteAllText($archivo, $c.Archivo, (New-Object Text.UTF8Encoding $false))
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto -ArchivoClave $archivo | Out-Null } catch { $fallo = $_.Exception.Message }
+                Igual 0 $capturasDePrueba.Count "envios con $($c.Que) de -ArchivoClave"
+                Afirmar $fallo "probar.ps1 no fallo con $($c.Que) de -ArchivoClave"
+                if ($c.Provider -eq 'openai') { Afirmar ($fallo -match 'Anthropic' -and $fallo -match 'OpenAI') "el motivo no nombra a los dos proveedores: $fallo" }
+            }
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal, $archivo -ErrorAction SilentlyContinue }
     }
 
     # --- Recorrido del atajo -------------------------------------------------------------------------------------
@@ -683,6 +823,58 @@ try {
         } finally { Parar $p }
     }
     Remove-Item $rutaLocal -ErrorAction SilentlyContinue
+
+    $localOpenAI = "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=none`r`n[anthro]`r`nhotkey=^+!F9`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`nprovider=anthropic`r`nmodel=claude-sonnet-5-5`r`neffort=medium`r`n"
+    function Respuesta-OpenAI([string]$status = 'completed', $contenido = @(@{ type = 'output_text'; text = 'RESULTADO DE PRUEBA' })) {
+        $r = @{ id = 'resp_prueba'; object = 'response'; status = $status; output = @(@{ type = 'message'; role = 'assistant'; content = @($contenido) }) }
+        if ($status -eq 'incomplete') { $r.incomplete_details = @{ reason = 'max_output_tokens' } }
+        $r
+    }
+
+    Prueba 'atajo: con provider=openai envia una vez lo de la entrada sin red, con Bearer y la clave del registro' {
+        Escribir-LocalDelCheckout $localOpenAI; $script:creoLocal = $true
+        Poner-Clave $claveO
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio @{ TRANSFORMS_API_KEY = (Nuevo-Centinela 'openai') }
+        try {
+            Poner-Respuesta 200 (Respuesta-OpenAI)
+            $res = Disparar $p '^!e'
+            Igual 1 (@(Envios).Count) 'envios'
+            Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'respuesta completa'
+            Afirmar-IgualSinRed (@(Envios)[-1]) 'pulir' $claveO
+            $casos = @(@('incomplete', (Respuesta-OpenAI 'incomplete')), @('refusal', (Respuesta-OpenAI 'completed' @(@{ type = 'refusal'; refusal = 'No.' }))))
+            foreach ($caso in $casos) {
+                Poner-Respuesta 200 $caso[1]
+                $antes = @(Envios).Count
+                $res = Disparar $p '^!e' 'atajo' 1500
+                Igual 1 (@(Envios).Count - $antes) "envios con $($caso[0])"
+                Afirmar-SinCambios $res $caso[0]
+            }
+        } finally { Poner-Clave $claveA; Parar $p }
+    }
+
+    Prueba 'atajo: guarda de proveedor, sin envios y con el aviso que nombra a los dos' {
+        Escribir-LocalDelCheckout $localOpenAI; $script:creoLocal = $true
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-OpenAI)
+            $casos = @(@('clave de Anthropic con provider=openai', $claveA, '^!e', $true), @('clave de OpenAI con provider=anthropic', $claveO, '^+!{F9}', $true),
+                @('clave de forma desconocida con provider=openai', (Nuevo-Centinela 'desconocida'), '^!e', $false),
+                @('clave de forma desconocida con provider=anthropic', (Nuevo-Centinela 'desconocida'), '^+!{F9}', $false))
+            foreach ($c in $casos) {
+                Poner-Clave $c[1]
+                $res = Disparar $p $c[2] 'atajo' 1500
+                Igual 0 (@(Envios).Count) "envios con $($c[0])"
+                Afirmar-SinCambios $res $c[0]
+                if ($c[3]) {
+                    Afirmar (@($res.avisos | Where-Object { $_ -match 'Anthropic' -and $_ -match 'OpenAI' -and $_ -match 'provider=' }).Count) "no aparecio el aviso que nombra a los dos proveedores con $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                } else {
+                    Afirmar (@($res.avisos | Where-Object { $_ -match 'sk-ant-' -and $_ -match 'TRANSFORMS_API_KEY' }).Count) "no aparecio el aviso de clave desconocida con $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                }
+            }
+        } finally { Poner-Clave $claveA; Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
 
     # --- Instancia residente -------------------------------------------------------------------------------------
 

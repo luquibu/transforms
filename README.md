@@ -1,6 +1,6 @@
 # Transforms
 
-Script de AutoHotkey v2 que queda residente en la bandeja. Seleccionás texto en cualquier app, apretás el atajo de un transform y la respuesta de Claude reemplaza la selección.
+Script de AutoHotkey v2 que queda residente en la bandeja. Seleccionás texto en cualquier app, apretás el atajo de un transform y la respuesta del modelo reemplaza la selección. Funciona con una API key de Anthropic (Claude) o con una de OpenAI, un proveedor por vez.
 
 | Atajo | Transform | Prompt |
 |---|---|---|
@@ -12,14 +12,15 @@ Script de AutoHotkey v2 que queda residente en la bandeja. Seleccionás texto en
 ## Instalación
 
 1. Instalá AutoHotkey v2 desde autohotkey.com.
-2. Creá la variable de entorno de usuario `TRANSFORMS_API_KEY` con tu clave: Configuración de Windows → buscá "variables de entorno" → "Editar las variables de entorno de esta cuenta" → Nueva. No la llames `ANTHROPIC_API_KEY`: Claude Code y las apps que lo lanzan toman esa variable automáticamente y facturan su uso a tu clave.
-3. Abrí `transforms.ahk` con doble clic. Para que arranque con Windows, poné un acceso directo a `transforms.ahk` en la carpeta que abre `shell:startup` (Win+R).
+2. Creá la variable de entorno de usuario `TRANSFORMS_API_KEY` con tu clave: Configuración de Windows → buscá "variables de entorno" → "Editar las variables de entorno de esta cuenta" → Nueva. No la llames `ANTHROPIC_API_KEY` ni `OPENAI_API_KEY`: Claude Code y otras herramientas de esos proveedores pueden tomar esas variables automáticamente y facturar su uso a tu clave.
+3. Si la clave es de OpenAI, poné `provider=openai` y un modelo de OpenAI en `config.local.ini` (ver [Proveedores](#proveedores)).
+4. Abrí `transforms.ahk` con doble clic. Para que arranque con Windows, poné un acceso directo a `transforms.ahk` en la carpeta que abre `shell:startup` (Win+R).
 
 ## Uso
 
 - Mientras espera la respuesta muestra un aviso junto al mouse; Esc cancela el pedido. Atiende un pedido a la vez.
 - Ctrl+Z en la app deshace el reemplazo. El portapapeles vuelve a su contenido anterior después de pegar.
-- Si no hay texto seleccionado, falta la clave, la configuración tiene un valor que no admite, la API devuelve un error o se agota el tiempo, avisa y no toca el texto.
+- Si no hay texto seleccionado, falta la clave, la clave no es del proveedor configurado, la configuración tiene un valor que no admite, la API devuelve un error o se agota el tiempo, avisa y no toca el texto.
 - Si cambiás de ventana antes de que llegue la respuesta, el resultado queda en el portapapeles en lugar de pegarse.
 - La clave se lee en cada atajo, primero del valor guardado de `TRANSFORMS_API_KEY` y después del entorno con el que arrancó el script: una clave nueva vale desde el atajo siguiente, sin Recargar.
 
@@ -43,26 +44,37 @@ Claves de `[general]`, que cualquier transform puede pisar:
 | Clave | Valores | Qué manda |
 |---|---|---|
 | `config_format` | número | No se manda. Es la versión del formato de la configuración; la guía de Agentic Manager escribe `config.local.ini` solo si es 2 o mayor. |
-| `provider` | `anthropic` | A qué API va el pedido. |
+| `provider` | `anthropic` u `openai` | A qué API va el pedido. La clave guardada tiene que ser de ese proveedor. |
 | `model` | el `id` del modelo | `model`. transforms no conoce modelos: manda el que diga la configuración. |
-| `effort` | `low`, `medium`, `high`… | `output_config.effort`. |
-| `thinking` | `auto`, `adaptive`, `between_tools` o `disabled` | `auto` no manda el campo; los demás mandan `thinking: {type: "<valor>"}`. |
-| `fallbacks` | `default` u `off` | `default` manda `fallbacks: "default"` con el encabezado `anthropic-beta` de esa función; `off` no manda ninguno de los dos. |
-| `max_tokens` | número | `max_tokens`. Lo que el modelo razona cuenta dentro de este límite. |
+| `effort` | `low`, `medium`, `high`… (con OpenAI también `none`) | `output_config.effort` con Anthropic y `reasoning.effort` con OpenAI. |
+| `thinking` | `auto`, `adaptive`, `between_tools` o `disabled` | Solo con Anthropic: `auto` no manda el campo; los demás mandan `thinking: {type: "<valor>"}`. |
+| `fallbacks` | `default` u `off` | Solo con Anthropic: `default` manda `fallbacks: "default"` con el encabezado `anthropic-beta` de esa función; `off` no manda ninguno de los dos. |
+| `max_tokens` | número | `max_tokens` con Anthropic y `max_output_tokens` con OpenAI. Lo que el modelo razona cuenta dentro de este límite. |
 | `timeout_s` | segundos | Cuánto espera la respuesta antes de cancelar. |
 
-Con un valor de `provider`, `thinking` o `fallbacks` que no está en la lista, el atajo avisa nombrando la clave y el valor y no envía nada. Si la API rechaza la combinación de modelo y valores, el atajo muestra su mensaje.
+Con un valor de `provider` que no está en la lista, o de `thinking` o `fallbacks` con Anthropic, el atajo avisa nombrando la clave y el valor y no envía nada. Si la API rechaza la combinación de modelo y valores, el atajo muestra su mensaje.
 
 La guía "Corregir y transformar texto con transforms" de Agentic Manager deja elegir el modelo y el nivel de razonamiento, y escribe la elección en `[general]` de `config.local.ini`: cambia los valores generales, y un transform con valores propios en esas claves los conserva. Los niveles se traducen así (límites iniciales, que se ajustan con pedidos reales):
 
-| Nivel | `effort` | `max_tokens` | `timeout_s` |
-|---|---|---|---|
-| Sin razonar | `medium`, con `thinking` en `disabled` o `between_tools` | 8000 | 60 |
-| Bajo | `low` | 8000 | 60 |
-| Medio | `medium` | 8000 | 60 |
-| Alto | `high` | 16000 | 120 |
+| Nivel | `effort` con Anthropic | `effort` con OpenAI | `max_tokens` | `timeout_s` |
+|---|---|---|---|---|
+| Sin razonar | `medium`, con `thinking` en `disabled` o `between_tools` | `none` | 8000 | 60 |
+| Bajo | `low` | `low` | 8000 | 60 |
+| Medio | `medium` | `medium` | 8000 | 60 |
+| Alto | `high` | `high` | 16000 | 120 |
 
 Un nivel alto tarda más y, en un texto largo, puede cortarse por `max_tokens`; en ese caso el atajo avisa y no toca el texto.
+
+## Proveedores
+
+transforms habla con un proveedor por vez, el que dice `provider`, y usa una sola clave, la de `TRANSFORMS_API_KEY`, sea del proveedor que sea.
+
+- **Anthropic** (`provider=anthropic`): el pedido va a `https://api.anthropic.com/v1/messages`.
+- **OpenAI** (`provider=openai`): el pedido va a `https://api.openai.com/v1/responses` con `store: false`, para que OpenAI no guarde la respuesta. Solo se pega una respuesta completa: si llega cortada (`incomplete`), rechazada (`refusal`), fallida o sin texto, el atajo avisa y no toca el texto. Un 429 por falta de crédito o por el límite de gasto tiene su propio aviso, distinto del de esperar un momento. Lo que transforms supone de esta API salió de la documentación y está en la clase `OpenAI` de `lib/proveedores.ahk` (y en el bloque de OpenAI de `tests/probar.ps1`).
+
+Antes de cada envío, transforms comprueba que la clave sea del proveedor configurado, por cómo empieza: las de Anthropic empiezan con `sk-ant-`; las demás que empiezan con `sk-` son de OpenAI, salvo las `sk-or-` de OpenRouter. Si la clave es del otro proveedor o no tiene ninguna de esas formas, el atajo avisa nombrando a los dos y no envía nada: así un `provider` editado a mano no manda la clave al servidor equivocado.
+
+Para cambiar de proveedor, volvé a correr la guía de transforms de Agentic Manager con la clave del otro: guarda la clave nueva y escribe `provider` y el modelo. A mano: reemplazá el valor de `TRANSFORMS_API_KEY` y cambiá `provider`, `model` y `effort` en `[general]` de `config.local.ini`.
 
 ## Cambiar un transform
 
@@ -72,7 +84,7 @@ Un nivel alto tarda más y, en un texto largo, puede cortarse por `max_tokens`; 
 
 ## Probar los prompts
 
-`tests/probar.ps1` corre los casos de `tests/casos/<prompt>/` contra la API con el mismo pedido que arma el script (`config.ini` fusionado con `config.local.ini`) y guarda cada salida en `tests/salidas/<prompt>/`, que git ignora. Cada caso se llama por la trampa que cubre, por ejemplo `03-planificar-sin-push.txt`. Lee la clave como el script: el valor guardado de `TRANSFORMS_API_KEY` y, si no hay, el del entorno de la consola; `-ArchivoClave` la toma de un archivo.
+`tests/probar.ps1` corre los casos de `tests/casos/<prompt>/` contra la API del proveedor configurado, con la configuración del script (`config.ini` fusionado con `config.local.ini`), el mismo pedido y la misma comprobación de la clave, y guarda cada salida en `tests/salidas/<prompt>/`, que git ignora. Cada caso se llama por la trampa que cubre, por ejemplo `03-planificar-sin-push.txt`. Lee la clave como el script: el valor guardado de `TRANSFORMS_API_KEY` y, si no hay, el del entorno de la consola; `-ArchivoClave` la toma de un archivo.
 
 ```powershell
 .\tests\probar.ps1                               # todos los prompts

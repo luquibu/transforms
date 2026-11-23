@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Corre los casos de tests\casos contra la API del proveedor con la misma configuración que transforms.ahk
+Corre los casos de tests\casos contra la API del proveedor configurado (Anthropic u OpenAI) con la misma configuración que transforms.ahk
 (config.ini fusionado con config.local.ini) y guarda cada salida en tests\salidas\<prompt>\ para revisarla.
 
 .PARAMETER Solo
@@ -62,9 +62,19 @@ function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
     $cfg[$nombre]
 }
 
-# Pedido de cada proveedor. Es el que arma lib\proveedores.ahk: un cambio en el cuerpo o en los encabezados va en los dos.
+# Regla del comienzo de la clave, la misma que ProveedorDeClave de lib\proveedores.ahk: sk-ant- es de Anthropic; si no,
+# sk- es de OpenAI, salvo sk-or-, que es de OpenRouter. Devuelve el valor de provider, o $null si no es de ninguno.
+function Proveedor-DeClave([string]$c) {
+    if ($c.StartsWith('sk-ant-', [StringComparison]::Ordinal)) { return 'anthropic' }
+    if ($c.StartsWith('sk-', [StringComparison]::Ordinal) -and -not $c.StartsWith('sk-or-', [StringComparison]::Ordinal)) { return 'openai' }
+    $null
+}
+$nombresProveedor = @{ anthropic = 'Anthropic'; openai = 'OpenAI' }
+
+# Pedido y lectura de la respuesta de cada proveedor. Son los de lib\proveedores.ahk: un cambio en el cuerpo, en los
+# encabezados o en la lectura de la respuesta va en los dos.
 function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
-    switch (Valor-De $cfg 'provider' @('anthropic')) {
+    switch (Valor-De $cfg 'provider' @('anthropic', 'openai')) {
         'anthropic' {
             $thinking = Valor-De $cfg 'thinking' @('auto', 'adaptive', 'between_tools', 'disabled')
             $fallbacks = Valor-De $cfg 'fallbacks' @('default', 'off')
@@ -83,6 +93,18 @@ function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
             }
             @{ Uri = 'https://api.anthropic.com/v1/messages'; Encabezados = $encabezados; Cuerpo = $cuerpo }
         }
+        # OpenAI, sin probar con una clave: lo mismo que la clase OpenAI de lib\proveedores.ahk.
+        'openai' {
+            $cuerpo = @{
+                model             = $cfg.model
+                instructions      = $sistema
+                input             = $texto
+                reasoning         = @{ effort = $cfg.effort }
+                max_output_tokens = [int]$cfg.max_tokens
+                store             = $false
+            }
+            @{ Uri = 'https://api.openai.com/v1/responses'; Encabezados = @{ Authorization = "Bearer $clave" }; Cuerpo = $cuerpo }
+        }
     }
 }
 
@@ -98,12 +120,33 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
                 Salida    = $r.usage.output_tokens
             }
         }
+        'openai' {
+            # Partes de los items message que no son comentario intermedio (phase "commentary").
+            $partes = @(foreach ($item in @($r.output)) { if ($item.type -eq 'message' -and $item.phase -ne 'commentary') { $item.content } })
+            $stop = $r.status
+            if ($r.status -eq 'incomplete') { $stop = "incomplete ($($r.incomplete_details.reason))" }
+            if (@($partes | Where-Object type -eq 'refusal').Count) { $stop = "$stop, refusal" }
+            [pscustomobject]@{
+                Texto     = (($partes | Where-Object type -eq 'output_text').text -join '')
+                Stop      = $stop
+                CacheLee  = $r.usage.input_tokens_details.cached_tokens
+                CacheGrab = $null
+                Entrada   = $r.usage.input_tokens
+                Salida    = $r.usage.output_tokens
+            }
+        }
     }
 }
 
 function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
     $pedido = Armar-Pedido $cfg $sistema $texto
     $cuerpo = $pedido.Cuerpo | ConvertTo-Json -Depth 10
+    # Inmediatamente antes de enviar: la clave, venga del registro o de -ArchivoClave, tiene que ser del proveedor configurado.
+    $deClave = Proveedor-DeClave $clave
+    if (-not $deClave) { throw 'La clave no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-); no se envió nada.' }
+    if ($deClave -ne $cfg.provider) {
+        throw "La clave es de $($nombresProveedor[$deClave]) y la configuración dice provider=$($cfg.provider) ($($nombresProveedor[$cfg.provider])); no se envió nada."
+    }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-RestMethod -Method Post -Uri $pedido.Uri -Headers $pedido.Encabezados `
         -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec ([int]$cfg.timeout_s)
