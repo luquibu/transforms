@@ -23,8 +23,12 @@
 ;   portapapelesTomado toma el portapapeles durante tomadoMs, como otra aplicación que lo tiene abierto.
 ; Las demás:
 ;   escEnSegundaCopia  dispara y, cuando al Edit le llega el segundo Ctrl+C de transforms (la segunda copia de la
-;                      selección, después de que llegó la respuesta), pulsa Esc y recién después hace la copia. Después
-;                      espera esperaMs.
+;                      selección, después de que llegó la respuesta), pulsa Esc y recién después hace la copia: deja en
+;                      el portapapeles el texto seleccionado, o plan["copiaDistinta"] si el plan lo trae. Después espera
+;                      esperaMs.
+;   ventanaEnSegundaCopia  como escEnSegundaCopia, pero en lugar de pulsar Esc activa otra ventana del conductor, con
+;                      su propio Edit, y después hace la copia. El resultado trae textoOtra (el texto de ese Edit al
+;                      final) y otraActiva (1 si llegó a estar activa).
 ;   segundoAlPegar     dispara, espera a que el texto cambie y dispara atajo2 enseguida; después espera esperaMs.
 ;   consola            en lugar del Edit usa la consola de título plan["tituloConsola"], que abre y cierra
 ;                      correr-pruebas.ps1: selecciona todo con Ctrl+A, dispara y espera esperaMs. textoFinal queda
@@ -62,8 +66,12 @@ ExitApp(0)
 Ventana() {
     g := Gui("+AlwaysOnTop", "Prueba de transforms")
     campo := g.AddEdit("w500", plan["texto"])
-    estado := {esc: false, copias: 0, escEnviado: false}
+    estado := {esc: false, copias: 0, escEnviado: false, otraActiva: false}
     g.OnEvent("Escape", (*) => estado.esc := true)
+    if plan["accion"] = "ventanaEnSegundaCopia" {
+        otra := Gui("+AlwaysOnTop", "Otra ventana de la prueba de transforms")
+        campoOtra := otra.AddEdit("w500", "texto de la otra ventana")
+    }
     if plan.Has("copiaLentaMs")
         OnMessage(0x100, CopiaLenta)  ; WM_KEYDOWN
     g.Show()
@@ -80,8 +88,8 @@ Ventana() {
     if resultado["activa"] && resultado["foco"] && resultado["seleccion"] {
         ; Antes de pulsar: con la respuesta inmediata, el evento ya puede estar en el log cuando Pulsar vuelve.
         respuestasAntes := Respuestas()
-        if plan["accion"] = "escEnSegundaCopia"
-            OnMessage(0x100, EscEnSegundaCopia)  ; WM_KEYDOWN
+        if plan["accion"] = "escEnSegundaCopia" || plan["accion"] = "ventanaEnSegundaCopia"
+            OnMessage(0x100, SegundaCopia)  ; WM_KEYDOWN
         antes := Pulsar(plan["atajo"])
         switch plan["accion"] {
             case "atajo":
@@ -119,6 +127,11 @@ Ventana() {
                 Esperar(() => estado.escEnviado, 5000)
                 resultado["escEnviado"] := estado.escEnviado ? 1 : 0
                 Esperar(() => false, plan["esperaMs"])
+            case "ventanaEnSegundaCopia":
+                Esperar(() => estado.copias >= 2, 5000)
+                Esperar(() => false, plan["esperaMs"])
+                resultado["otraActiva"] := estado.otraActiva ? 1 : 0
+                resultado["textoOtra"] := campoOtra.Value
             case "portapapelesTomado":
                 Esperar(() => Respuestas() > respuestasAntes, 3000)
                 DllCall("OpenClipboard", "Ptr", g.Hwnd)
@@ -140,23 +153,35 @@ Ventana() {
 
     ; Con OnClipboardChange (pulsar Esc al segundo vaciado del portapapeles) una corrida del 2026-11-24 no vio el segundo
     ; vaciado y no pulsó Esc; el Ctrl+C llega siempre al Edit. Esc no se pulsa acá, con el Ctrl de transforms todavía
-    ; abajo: el conductor se queda con la tecla, pulsa Esc cuando transforms terminó de mandar Ctrl+C y después deja la
-    ; copia en el portapapeles, así transforms atiende Esc antes de ver la copia.
-    EscEnSegundaCopia(wParam, lParam, msg, hwnd) {
-        if estado.escEnviado || hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
+    ; abajo: el conductor se queda con la tecla, pulsa Esc (o activa la otra ventana) cuando transforms terminó de
+    ; mandar Ctrl+C y después deja la copia en el portapapeles, así transforms atiende Esc, o ve la otra ventana activa,
+    ; antes de ver la copia.
+    SegundaCopia(wParam, lParam, msg, hwnd) {
+        if estado.copias >= 2 || hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
             return
         estado.copias += 1
         if estado.copias < 2
             return
-        estado.escEnviado := true
-        SetTimer(EscYCopia, -50)
+        SetTimer(plan["accion"] = "escEnSegundaCopia" ? EscYCopia : VentanaYCopia, -50)
         return 0
     }
 
     EscYCopia() {
+        seleccionado := EditGetSelectedText(campo)
         SendInput("{Esc}")
+        estado.escEnviado := true
         Sleep(150)
-        A_Clipboard := EditGetSelectedText(campo)
+        A_Clipboard := plan.Get("copiaDistinta", seleccionado)
+    }
+
+    VentanaYCopia() {
+        seleccionado := EditGetSelectedText(campo)
+        otra.Show()
+        WinActivate("ahk_id " otra.Hwnd)
+        estado.otraActiva := WinWaitActive("ahk_id " otra.Hwnd, , 2) ? true : false
+        campoOtra.Focus()
+        Sleep(150)
+        A_Clipboard := seleccionado
     }
 
     CopiaLenta(wParam, lParam, msg, hwnd) {

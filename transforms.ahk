@@ -138,6 +138,10 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     try {
         if Cancelado
             return "Cancelado; el texto quedó como estaba."
+        ; La segunda copia puede tardar hasta ESPERA_COPIA_MS: si mientras tanto cambiaste de ventana, Ctrl+V iría a la
+        ; otra. No se la vuelve a traer.
+        if motivo = "" && !WinActive(ventana)
+            motivo := "Cambiaste de ventana: el resultado quedó en el portapapeles."
         try Hotkey("Esc", "Off")
         EscActivo := false
         A_Clipboard := resultado

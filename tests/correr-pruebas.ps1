@@ -19,7 +19,8 @@ Las claves son centinelas que se generan en cada corrida y nunca se imprimen ni 
 SHA256. Las pruebas escriben centinelas en TRANSFORMS_API_KEY de HKCU\Environment y nunca reemplazan ni borran un
 valor que no escribió la corrida: si al empezar la variable existe, no corren. Mientras corren no hay que usar el
 teclado ni el mouse. Al terminar la corrida, también si una prueba falla, el portapapeles vuelve a tener lo que tenía al
-empezar: tests\guardar-portapapeles.ahk lo guarda en memoria y lo devuelve después de parar transforms.
+empezar: tests\guardar-portapapeles.ahk lo guarda en memoria y lo devuelve después de parar transforms. Si no lo puede
+devolver, porque otro programa lo tiene tomado, la corrida lo dice y sale 1.
 
 Cada corrida anota lo que crea en un registro propio, un JSON en %LOCALAPPDATA%\transforms-correr-pruebas: su carpeta
 temporal, cada proceso que arranca con su PID y su momento de inicio, el SHA256 de cada centinela que escribe, la
@@ -1880,10 +1881,13 @@ try {
                     @('sin texto', @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'x'; signature = 'x' }) }, 'llegó vacía'))) {
                 Poner-Respuesta 200 $caso[1]
                 $antes = @(Envios).Count
-                $res = Disparar $p '^!e' 'atajo' 1500
+                # Con max_tokens el conductor pulsa Esc al final: tiene que llegarle a él, no a transforms.
+                $extra = if ($caso[0] -eq 'max_tokens') { @{ escPropio = 1 } } else { @{} }
+                $res = Disparar $p '^!e' 'atajo' 1500 '' $extra
                 Igual 1 (@(Envios).Count - $antes) "envíos con $($caso[0])"
                 Afirmar-SinCambios $res $caso[0]
                 Afirmar-Aviso $res $caso[2] $caso[0]
+                if ($caso[0] -eq 'max_tokens') { Igual 1 $res.escRecibido 'Esc en la ventana del conductor después de max_tokens (transforms sigue atendiendo Esc)' }
             }
             Poner-Respuesta 200 (Respuesta-Anthropic)
             $claveNueva = Nuevo-Centinela 'anthropic'
@@ -1899,7 +1903,8 @@ try {
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic) 1
-            $res = Disparar $p '^!e' 'esc'
+            $res = Disparar $p '^!e' 'esc' 4000 '' @{ escPropio = 1 }
+            Igual 1 $res.escRecibido 'segundo Esc en la ventana del conductor después de cancelar (transforms sigue atendiendo Esc)'
             Igual 1 (@(Envios).Count) 'envíos antes de Esc'
             Igual 1 (@(Eventos | Where-Object evento -eq 'abort').Count) 'Abort al pulsar Esc'
             Afirmar-SinCambios $res 'Esc'
@@ -1988,19 +1993,39 @@ try {
     }
 
     # Un Esc pulsado después de que llegó la respuesta, mientras transforms vuelve a copiar la selección antes de pegar,
-    # también cancela: el conductor lo pulsa cuando al Edit le llega el segundo Ctrl+C de transforms.
+    # también cancela: el conductor lo pulsa cuando al Edit le llega el segundo Ctrl+C de transforms. Después deja en el
+    # portapapeles otro texto, como si la selección hubiera cambiado: Esc va primero, así que el aviso es el de cancelar
+    # y el portapapeles vuelve a tener el valor de control, no el resultado.
     Prueba 'atajo: Esc pulsado durante la segunda copia, con la respuesta ya llegada, cancela sin pegar' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            $res = Disparar $p '^!e' 'escEnSegundaCopia' 2000
+            $res = Disparar $p '^!e' 'escEnSegundaCopia' 2000 '' @{ copiaDistinta = 'otro texto seleccionado' }
             Igual 1 $res.escEnviado 'Esc pulsado en la segunda copia'
             Igual 1 (@(Envios).Count) 'envíos'
             Afirmar-SinCambios $res 'Esc en la segunda copia'
             Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc en la segunda copia'
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después de Esc en la segunda copia'
+        } finally { Cerrar-Transforms $p }
+    }
+
+    # La segunda copia puede tardar hasta ESPERA_COPIA_MS: si mientras tanto la persona activa otra ventana, Ctrl+V iría
+    # a esa. Cuando al Edit le llega el segundo Ctrl+C, el conductor activa otra ventana suya y después deja la copia:
+    # transforms no pega en ninguna de las dos y deja el resultado en el portapapeles.
+    Prueba 'atajo: si cambiás de ventana durante la segunda copia no pega y deja el resultado en el portapapeles' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            $res = Disparar $p '^!e' 'ventanaEnSegundaCopia' 2000 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA' }
+            Igual 1 $res.otraActiva 'la otra ventana llegó a estar activa'
+            Igual 1 (@(Envios).Count) 'envíos'
+            Igual $textoAtajo $res.textoFinal 'texto de la ventana de la selección'
+            Igual 'texto de la otra ventana' $res.textoOtra 'texto de la otra ventana'
+            Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado'
+            Afirmar-Aviso $res 'Cambiaste de ventana: el resultado quedó en el portapapeles.' 'cambio de ventana en la segunda copia'
         } finally { Cerrar-Transforms $p }
     }
 
@@ -2128,7 +2153,8 @@ try {
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic) 1
-            $res = Disparar $p '^+!{F8}' 'plazo' 3000
+            $res = Disparar $p '^+!{F8}' 'plazo' 3000 '' @{ escPropio = 1 }
+            Igual 1 $res.escRecibido 'Esc en la ventana del conductor después del plazo vencido (transforms sigue atendiendo Esc)'
             Igual 1 (@(Envios).Count) 'envíos'
             Igual 1 (@(Eventos | Where-Object evento -eq 'abort').Count) 'Abort al vencer el plazo'
             Afirmar-SinCambios $res 'plazo vencido'
