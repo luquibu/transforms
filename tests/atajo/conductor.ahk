@@ -43,6 +43,9 @@
 ;                         también sin su contenido; en la consola, sin los blancos de los bordes.
 ;   copiaLentaMs          el Edit no copia con Ctrl+C: deja el texto seleccionado en el portapapeles esos ms después,
 ;                         como una aplicación lenta.
+;   archivoCopiado        el Edit no copia con Ctrl+C: deja en el portapapeles una lista de archivos (CF_HDROP) con
+;                         ese archivo, como el Explorador con un archivo seleccionado; con conTexto, también el texto
+;                         seleccionado (CF_UNICODETEXT) al lado.
 ;   escPropio             al final pulsa Esc y el resultado dice si llegó a la ventana del conductor (escRecibido, 1 o
 ;                         0): no llega si transforms sigue atendiendo Esc.
 
@@ -81,6 +84,8 @@ Ventana() {
     }
     if plan.Has("copiaLentaMs")
         OnMessage(0x100, CopiaLenta)  ; WM_KEYDOWN
+    if plan.Has("archivoCopiado")
+        OnMessage(0x100, CopiaArchivos)  ; WM_KEYDOWN
     g.Show()
     WinActivate("ahk_id " g.Hwnd)
     resultado["activa"] := WinWaitActive("ahk_id " g.Hwnd, , 3) ? 1 : 0
@@ -206,6 +211,14 @@ Ventana() {
             A_Clipboard := seleccionado
     }
 
+    CopiaArchivos(wParam, lParam, msg, hwnd) {
+        if hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
+            return
+        texto := plan.Get("conTexto", 0) ? EditGetSelectedText(campo) : ""
+        SetTimer(() => PonerArchivos(g.Hwnd, plan["archivoCopiado"], texto), -50)
+        return 0
+    }
+
     CopiaLenta(wParam, lParam, msg, hwnd) {
         if hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
             return
@@ -318,4 +331,26 @@ TextoTooltip(hw, pid) {
     DllCall("VirtualFreeEx", "Ptr", proc, "Ptr", remoto, "UPtr", 0, "UInt", 0x8000)
     DllCall("CloseHandle", "Ptr", proc)
     return texto
+}
+
+; Deja en el portapapeles una lista de archivos con ruta (CF_HDROP, un DROPFILES con rutas UTF-16) y, si texto no está
+; vacío, ese texto como CF_UNICODETEXT.
+PonerArchivos(hwnd, ruta, texto) {
+    tam := 20 + (StrLen(ruta) + 2) * 2
+    h := DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", tam, "Ptr")  ; GMEM_MOVEABLE | GMEM_ZEROINIT
+    p := DllCall("GlobalLock", "Ptr", h, "Ptr")
+    NumPut("UInt", 20, p, 0)  ; pFiles: las rutas empiezan después de la estructura
+    NumPut("UInt", 1, p, 16)  ; fWide
+    StrPut(ruta, p + 20, "UTF-16")
+    DllCall("GlobalUnlock", "Ptr", h)
+    DllCall("OpenClipboard", "Ptr", hwnd)
+    DllCall("EmptyClipboard")
+    DllCall("SetClipboardData", "UInt", 15, "Ptr", h)  ; CF_HDROP
+    if texto != "" {
+        ht := DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", (StrLen(texto) + 1) * 2, "Ptr")
+        StrPut(texto, DllCall("GlobalLock", "Ptr", ht, "Ptr"), "UTF-16")
+        DllCall("GlobalUnlock", "Ptr", ht)
+        DllCall("SetClipboardData", "UInt", 13, "Ptr", ht)  ; CF_UNICODETEXT
+    }
+    DllCall("CloseClipboard")
 }

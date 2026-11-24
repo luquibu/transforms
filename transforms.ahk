@@ -95,7 +95,9 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     global Cancelado, EscActivo
     A_Clipboard := ""
     Send("^c")
-    if !ClipWait(ESPERA_COPIA_MS / 1000) || Trim(A_Clipboard, " `t`r`n") = ""
+    ; Con archivos seleccionados, como en el Explorador, la copia deja una lista de archivos: no hay texto seleccionado,
+    ; aunque haya texto al lado. Se mira antes de leer el portapapeles como texto.
+    if !ClipWait(ESPERA_COPIA_MS / 1000) || HayArchivos() || Trim(A_Clipboard, " `t`r`n") = ""
         return "No hay texto seleccionado."
     texto := NormalizarSeleccion(A_Clipboard)
     ventana := WinExist("A")
@@ -164,18 +166,23 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
 }
 
 ; Vuelve a copiar la selección. Devuelve "igual" si sigue siendo el texto que se mandó y "distinta" si no (sin
-; selección no llega nada al portapapeles en ESPERA_COPIA_MS). Devuelve "ventana", sin mandar Ctrl+C, si después de
-; vaciar el portapapeles la ventana de la selección ya no es la activa: vaciarlo puede esperar hasta un segundo si otro
-; programa lo tiene tomado, y el Ctrl+C iría a la otra ventana, que puede ser una consola.
+; selección no llega nada al portapapeles en ESPERA_COPIA_MS, y una selección que pasó a ser de archivos deja una lista
+; de archivos). Devuelve "ventana", sin mandar Ctrl+C, si después de vaciar el portapapeles la ventana de la selección
+; ya no es la activa: vaciarlo puede esperar hasta un segundo si otro programa lo tiene tomado, y el Ctrl+C iría a la
+; otra ventana, que puede ser una consola.
 SegundaCopia(texto, ventana) {
     A_Clipboard := ""
     if !WinActive(ventana)
         return "ventana"
     Send("^c")
-    if !ClipWait(ESPERA_COPIA_MS / 1000)
+    if !ClipWait(ESPERA_COPIA_MS / 1000) || HayArchivos()
         return "distinta"
     return NormalizarSeleccion(A_Clipboard) == texto ? "igual" : "distinta"
 }
+
+; Dice si el portapapeles tiene una lista de archivos (CF_HDROP), tenga o no texto al lado. ClipWait la acepta como si
+; fuera texto, y A_Clipboard la lee como las rutas de los archivos.
+HayArchivos() => DllCall("IsClipboardFormatAvailable", "UInt", 15)
 
 EsConsola(ventana) {
     try clase := WinGetClass(ventana)

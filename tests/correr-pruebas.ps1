@@ -530,7 +530,8 @@ function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$acc
         Igual 1 $res.sinAvisoPrevio 'transforms siguió mostrando un aviso 6 s antes de pulsar el atajo; sinAvisoPrevio'
         $errores = Join-Path $prueba 'errores.log'
         if (Test-Path $errores) { throw "transforms registro un error: $(Get-Content $errores -Raw)" }
-        $sinCopia = @($res.avisos | Where-Object { $_ -like 'No hay texto seleccionado*' }).Count -and $res.textoFinal -ceq $textoAtajo
+        # Con archivoCopiado ese aviso es lo que la prueba espera: no se repite.
+        $sinCopia = @($res.avisos | Where-Object { $_ -like 'No hay texto seleccionado*' }).Count -and $res.textoFinal -ceq $textoAtajo -and -not $extra.ContainsKey('archivoCopiado')
         if (-not $sinCopia -or $intento -ge 3) { return $res }
         $script:reintentos++
         Start-Sleep -Milliseconds 500
@@ -2215,9 +2216,16 @@ try {
             @{ Que = '37 caracteres con dígito y mayúscula'; Valor = 'claude-xsk-A1' + ('b' * 35); Rechazado = $true },
             @{ Que = '36 caracteres con dígito y mayúscula'; Valor = 'claude-xsk-A1' + ('b' * 34); Rechazado = $false },
             @{ Que = '40 caracteres con mayúscula y sin dígito'; Valor = 'claude-xsk-A' + ('b' * 39); Rechazado = $false },
-            @{ Que = '40 caracteres con dígito y sin mayúscula'; Valor = 'claude-xsk-1' + ('b' * 39); Rechazado = $false })
+            @{ Que = '40 caracteres con dígito y sin mayúscula'; Valor = 'claude-xsk-1' + ('b' * 39); Rechazado = $false },
+            @{ Que = '37 caracteres con dígito y mayúscula seguidos de un espacio y más texto'; Valor = 'claude-xsk-A1' + ('b' * 35) + ' high'
+                Rechazado = $true; Enmascarado = 'claude-xsk-*** high' },
+            @{ Que = '36 caracteres con dígito y mayúscula cortados por dos puntos'; Valor = 'claude-xsk-A1' + ('b' * 34) + ':x'; Rechazado = $false },
+            @{ Que = '22 caracteres cortados por un punto y 20 más con dígito y mayúscula'; Valor = 'claude-xsk-A1' + ('b' * 20) + '.B1' + ('b' * 18)
+                Rechazado = $false })
+        # Cada caso se prueba entero y las fallas se juntan: una regla equivocada puede romper más de uno.
+        $fallas = New-Object Collections.Generic.List[string]
         try {
-            foreach ($c in $casos) {
+            foreach ($c in $casos) { try {
                 $que = $c.Que
                 Escribir-LocalDelCheckout "[general]`r`nprovider=anthropic`r`nmodel=$($c.Valor)`r`n"
                 $sinRed = Pedido-SinRed 'pulir'
@@ -2232,11 +2240,12 @@ try {
                     $envios = @(Envios)
                 } finally { Cerrar-Transforms $p }
                 if ($c.Rechazado) {
-                    $esperado = 'Valor no válido en la configuración: model=claude-xsk-*** (parece una clave de API, que no se manda); no se envió nada.'
+                    $enmascarado = if ($c.Enmascarado) { $c.Enmascarado } else { 'claude-xsk-***' }
+                    $esperado = "Valor no válido en la configuración: model=$enmascarado (parece una clave de API, que no se manda); no se envió nada."
                     Igual 3 $sinRed.Codigo "código de la entrada sin red con $que"
                     Igual $esperado $sinRed.Errores.Trim() "motivo de la entrada sin red con $que"
                     Igual 0 $capturasDePrueba.Count "envíos de probar.ps1 con $que"
-                    Afirmar ($fallo -and $fallo.Contains('model=claude-xsk-*** (parece una clave de API')) "motivo de probar.ps1 con $($que): $fallo"
+                    Afirmar ($fallo -and $fallo.Contains("model=$enmascarado (parece una clave de API")) "motivo de probar.ps1 con $($que): $fallo"
                     Igual 0 $envios.Count "envíos del atajo con $que"
                     Afirmar-SinCambios $res $que
                     Afirmar-Aviso $res $esperado $que
@@ -2250,8 +2259,9 @@ try {
                     Igual $c.Valor (($envios[0].cuerpo | ConvertFrom-Json).model) "model del atajo con $que"
                     Afirmar-Pegado $res 'RESULTADO DE PRUEBA' $que
                 }
-            }
+            } catch { $fallas.Add("$($c.Que): $($_.Exception.Message)") } }
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+        Afirmar ($fallas.Count -eq 0) ($fallas -join ' || ')
     }
 
     # Una clave pegada por error como valor de una opción no se muestra: el aviso la enmascara como sk-***.
@@ -2266,6 +2276,34 @@ try {
             Afirmar-Aviso $res 'Valor no válido en la configuración: provider=sk-*** (se admite anthropic, openai); no se envió nada.' 'provider con forma de clave'
             Afirmar (-not @($res.avisos | Where-Object { $_.Contains('Inventad') }).Count) "el aviso muestra la clave (avisos: $($res.avisos -join ' / '))"
         } finally { Cerrar-Transforms $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Con un archivo seleccionado, como en el Explorador, la copia deja en el portapapeles una lista de archivos
+    # (CF_HDROP), sola o con texto al lado: no es una selección de texto. El conductor la deja en lugar de copiar el
+    # Edit, en la primera copia y en cualquier otra, con un archivo de la carpeta temporal de la prueba.
+    Prueba 'atajo: una lista de archivos en el portapapeles, sola o con texto, no es una selección de texto' {
+        $archivo = Join-Path $temporal ('archivo-copiado-' + (Aleatorio) + '.txt')
+        [IO.File]::WriteAllText($archivo, 'contenido de prueba', (New-Object Text.UTF8Encoding $false))
+        # Cada caso se prueba entero y las fallas se juntan.
+        $fallas = New-Object Collections.Generic.List[string]
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            foreach ($conTexto in 0, 1) {
+                $que = if ($conTexto) { 'lista de archivos con texto' } else { 'lista de archivos sola' }
+                try {
+                    $antes = @(Envios).Count
+                    $res = Disparar $p '^!e' 'atajo' 2500 '' @{ archivoCopiado = $archivo; conTexto = $conTexto }
+                    $nuevos = @(@(Envios) | Select-Object -Skip $antes)
+                    $enviado = @($nuevos | ForEach-Object { ($_.cuerpo | ConvertFrom-Json).messages[0].content }) -join ' / '
+                    Igual 0 $nuevos.Count "envíos con $que (texto enviado: $enviado)"
+                    Afirmar-SinCambios $res $que
+                    Igual 'No hay texto seleccionado.' (@($res.avisos) -join ' / ') "avisos con $que"
+                } catch { $fallas.Add($_.Exception.Message) }
+            }
+        } finally { Cerrar-Transforms $p }
+        Afirmar ($fallas.Count -eq 0) ($fallas -join ' || ')
     }
 
     # Después de pegar, transforms espera ESPERA_PEGADO_MS antes de devolver el portapapeles: otro atajo en ese momento
