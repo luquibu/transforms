@@ -217,8 +217,10 @@ DetalleDelProveedor(mensaje) {
 ;   task-update no cambia;
 ; - una clave pegada a lo que va antes, en cualquier lugar del texto: sk- seguido de 37 o más caracteres de
 ;   [A-Za-z0-9_-] entre los que hay un dígito y una mayúscula. Toda clave de los dos proveedores es más larga y tiene
-;   los dos; un nombre de modelo afinado como ft:gpt-6-luna:team:helpdesk-triage-classifier-v2:AbCd1234 no la cumple.
-;   Agentic Manager usa esta misma regla para el mismo caso.
+;   los dos. Un nombre de modelo afinado común, como ft:gpt-6-luna:team:helpdesk-triage-classifier-v2:AbCd1234, no la
+;   cumple; uno cuyo sufijo tiene una palabra que termina en sk, un guion y 37 o más de esos caracteres con un dígito y
+;   una mayúscula, como helpdesk-Tier2-customer-support-escalation-classifier, sí: se rechaza como si tuviera una
+;   clave, y la salida es otro sufijo. Agentic Manager usa esta misma regla para el mismo caso.
 EnmascararClaves(texto) {
     texto := RegExReplace(texto, "(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}", "sk-***")
     return RegExReplace(texto, "sk-(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{37,}", "sk-***")

@@ -2207,6 +2207,53 @@ try {
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
+    # La segunda regla de EnmascararClaves, sola: cada valor va pegado detrás de claude-x, así que la primera regla no
+    # lo ve. Cuenta 37 o más caracteres después de sk- y pide un dígito y una mayúscula entre ellos; lo que no la cumple
+    # llega al pedido tal como está, desde la entrada sin red, desde probar.ps1 y desde el atajo.
+    Prueba 'atajo, sin red y probar.ps1: la regla de la clave pegada pide 37 caracteres con un dígito y una mayúscula' {
+        $casos = @(
+            @{ Que = '37 caracteres con dígito y mayúscula'; Valor = 'claude-xsk-A1' + ('b' * 35); Rechazado = $true },
+            @{ Que = '36 caracteres con dígito y mayúscula'; Valor = 'claude-xsk-A1' + ('b' * 34); Rechazado = $false },
+            @{ Que = '40 caracteres con mayúscula y sin dígito'; Valor = 'claude-xsk-A' + ('b' * 39); Rechazado = $false },
+            @{ Que = '40 caracteres con dígito y sin mayúscula'; Valor = 'claude-xsk-1' + ('b' * 39); Rechazado = $false })
+        try {
+            foreach ($c in $casos) {
+                $que = $c.Que
+                Escribir-LocalDelCheckout "[general]`r`nprovider=anthropic`r`nmodel=$($c.Valor)`r`n"
+                $sinRed = Pedido-SinRed 'pulir'
+                $capturasDePrueba.Clear()
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                Limpiar-Log
+                $p = Arrancar-Transforms $envoltorio
+                try {
+                    Poner-Respuesta 200 (Respuesta-Anthropic)
+                    $res = Disparar $p '^!e' 'atajo' 1500
+                    $envios = @(Envios)
+                } finally { Cerrar-Transforms $p }
+                if ($c.Rechazado) {
+                    $esperado = 'Valor no válido en la configuración: model=claude-xsk-*** (parece una clave de API, que no se manda); no se envió nada.'
+                    Igual 3 $sinRed.Codigo "código de la entrada sin red con $que"
+                    Igual $esperado $sinRed.Errores.Trim() "motivo de la entrada sin red con $que"
+                    Igual 0 $capturasDePrueba.Count "envíos de probar.ps1 con $que"
+                    Afirmar ($fallo -and $fallo.Contains('model=claude-xsk-*** (parece una clave de API')) "motivo de probar.ps1 con $($que): $fallo"
+                    Igual 0 $envios.Count "envíos del atajo con $que"
+                    Afirmar-SinCambios $res $que
+                    Afirmar-Aviso $res $esperado $que
+                } else {
+                    Igual 0 $sinRed.Codigo "código de la entrada sin red con $que ($($sinRed.Errores))"
+                    Igual $c.Valor (($sinRed.Cuerpo | ConvertFrom-Json).model) "model de la entrada sin red con $que"
+                    Afirmar (-not $fallo) "probar.ps1 falló con $($que): $fallo"
+                    Igual 1 $capturasDePrueba.Count "envíos de probar.ps1 con $que"
+                    Igual $c.Valor (($capturasDePrueba[0].Cuerpo | ConvertFrom-Json).model) "model de probar.ps1 con $que"
+                    Igual 1 $envios.Count "envíos del atajo con $que (avisos: $($res.avisos -join ' / '))"
+                    Igual $c.Valor (($envios[0].cuerpo | ConvertFrom-Json).model) "model del atajo con $que"
+                    Afirmar-Pegado $res 'RESULTADO DE PRUEBA' $que
+                }
+            }
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
     # Una clave pegada por error como valor de una opción no se muestra: el aviso la enmascara como sk-***.
     Prueba 'atajo: un valor de la configuración con forma de clave se avisa enmascarado' {
         Escribir-LocalDelCheckout "[general]`r`nprovider=$claveInventada`r`n"
