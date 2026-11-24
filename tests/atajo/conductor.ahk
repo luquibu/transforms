@@ -17,6 +17,16 @@
 ;   esc      dispara, espera el envío y pulsa Esc.
 ;   ocupado  dispara, espera el envío, dispara atajo2 y cuenta los envíos nuevos; después pulsa Esc.
 ;   plazo    dispara y espera esperaMs sin hacer nada más.
+; Las acciones que siguen usan "demora" del transporte de prueba: actúan cuando la respuesta ya está lista y todavía no
+; llegó a transforms (el evento "respuesta" del log), y después esperan esperaMs.
+;   seleccion          cambia la selección del Edit a plan["seleccion"] ([inicio, fin], en caracteres).
+;   escAlResponder     pulsa Esc.
+;   portapapelesTomado toma el portapapeles durante tomadoMs, como otra aplicación que lo tiene abierto.
+;   segundoAlPegar     dispara, espera a que el texto cambie y dispara atajo2 enseguida; después espera esperaMs.
+;   consola            en lugar del Edit usa una consola (conhost con cmd) que muestra el texto, selecciona todo con
+;                      Ctrl+A y dispara; espera esperaMs y cierra la consola. textoFinal queda vacío.
+; Si el plan trae portapapelesEsperado, el resultado dice si el portapapeles terminó con ese texto
+; (portapapelesEsperado, 1 o 0), también sin su contenido.
 
 portapapelesInicial := ClipboardAll()
 OnExit((*) => (A_Clipboard := portapapelesInicial, 0))
@@ -26,62 +36,122 @@ plan := Json.Load(FileRead(A_Args[1], "UTF-8"))
 resultado := Map("avisos", [])
 avisos := Map()
 
-g := Gui("+AlwaysOnTop", "Prueba de transforms")
-campo := g.AddEdit("w500", plan["texto"])
-g.Show()
-WinActivate("ahk_id " g.Hwnd)
-resultado["activa"] := WinWaitActive("ahk_id " g.Hwnd, , 3) ? 1 : 0
-campo.Focus()
-SendMessage(0xB1, 0, -1, campo)  ; EM_SETSEL: todo el texto
-A_Clipboard := plan["portapapeles"]
-ClipWait(2)
-; El servicio del portapapeles de Windows lo abre después de cada cambio: se le da tiempo antes de disparar.
-Sleep(600)
-resultado["foco"] := (WinActive("ahk_id " g.Hwnd) && ControlGetFocus("ahk_id " g.Hwnd) = campo.Hwnd) ? 1 : 0
-resultado["seleccion"] := EditGetSelectedText(campo) == plan["texto"] ? 1 : 0
-
-if resultado["activa"] && resultado["foco"] && resultado["seleccion"] {
-    ; transforms deja un aviso 4 s en pantalla: el de un disparo anterior no puede contar como de este.
-    resultado["sinAvisoPrevio"] := Esperar(() => !WinExist("ahk_class tooltips_class32 ahk_pid " plan["pid"]), 6000) ? 1 : 0
-    avisos.Clear()
-    antes := Envios()
-    SendInput(plan["atajo"])
-    switch plan["accion"] {
-        case "atajo":
-            fin := A_TickCount + plan["esperaMs"]
-            cambio := false
-            while A_TickCount < fin {
-                Observar()
-                if !cambio && campo.Value != plan["texto"] {
-                    cambio := true
-                    fin := A_TickCount + 800
-                }
-            }
-        case "esc":
-            Esperar(() => Envios() > antes, 3000)
-            Sleep(200)
-            SendInput("{Esc}")
-            Esperar(() => Abortos() > 0, 3000)
-            Esperar(() => false, 600)
-        case "ocupado":
-            Esperar(() => Envios() > antes, 3000)
-            Sleep(200)
-            SendInput(plan["atajo2"])
-            Esperar(() => false, 800)
-            resultado["enviosDurante"] := Envios() - antes
-            SendInput("{Esc}")
-            Esperar(() => Abortos() > 0, 3000)
-            Esperar(() => false, 600)
-        case "plazo":
-            Esperar(() => false, plan["esperaMs"])
-    }
-}
-resultado["textoFinal"] := campo.Value
+if plan["accion"] = "consola"
+    Consola()
+else
+    Ventana()
 resultado["portapapelesIgual"] := A_Clipboard == plan["portapapeles"] ? 1 : 0
+if plan.Has("portapapelesEsperado")
+    resultado["portapapelesEsperado"] := A_Clipboard == plan["portapapelesEsperado"] ? 1 : 0
 for aviso in avisos
     resultado["avisos"].Push(aviso)
 FileAppend(Json.Dump(resultado), A_Args[2], "UTF-8-RAW")
 ExitApp(0)
+
+Ventana() {
+    g := Gui("+AlwaysOnTop", "Prueba de transforms")
+    campo := g.AddEdit("w500", plan["texto"])
+    g.Show()
+    WinActivate("ahk_id " g.Hwnd)
+    resultado["activa"] := WinWaitActive("ahk_id " g.Hwnd, , 3) ? 1 : 0
+    campo.Focus()
+    SendMessage(0xB1, 0, -1, campo)  ; EM_SETSEL: todo el texto
+    A_Clipboard := plan["portapapeles"]
+    ClipWait(2)
+    ; El servicio del portapapeles de Windows lo abre después de cada cambio: se le da tiempo antes de disparar.
+    Sleep(600)
+    resultado["foco"] := (WinActive("ahk_id " g.Hwnd) && ControlGetFocus("ahk_id " g.Hwnd) = campo.Hwnd) ? 1 : 0
+    resultado["seleccion"] := EditGetSelectedText(campo) == plan["texto"] ? 1 : 0
+    if resultado["activa"] && resultado["foco"] && resultado["seleccion"] {
+        antes := Pulsar(plan["atajo"])
+        respuestasAntes := Respuestas()
+        switch plan["accion"] {
+            case "atajo":
+                fin := A_TickCount + plan["esperaMs"]
+                cambio := false
+                while A_TickCount < fin {
+                    Observar()
+                    if !cambio && campo.Value != plan["texto"] {
+                        cambio := true
+                        fin := A_TickCount + 800
+                    }
+                }
+            case "esc":
+                Esperar(() => Envios() > antes, 3000)
+                Sleep(200)
+                SendInput("{Esc}")
+                Esperar(() => Abortos() > 0, 3000)
+                Esperar(() => false, 600)
+            case "ocupado":
+                Esperar(() => Envios() > antes, 3000)
+                Sleep(200)
+                SendInput(plan["atajo2"])
+                Esperar(() => false, 800)
+                resultado["enviosDurante"] := Envios() - antes
+                SendInput("{Esc}")
+                Esperar(() => Abortos() > 0, 3000)
+                Esperar(() => false, 600)
+            case "plazo":
+                Esperar(() => false, plan["esperaMs"])
+            case "seleccion":
+                Esperar(() => Respuestas() > respuestasAntes, 3000)
+                SendMessage(0xB1, plan["seleccion"][1], plan["seleccion"][2], campo)
+                Esperar(() => false, plan["esperaMs"])
+            case "escAlResponder":
+                Esperar(() => Respuestas() > respuestasAntes, 3000)
+                SendInput("{Esc}")
+                Esperar(() => false, plan["esperaMs"])
+            case "portapapelesTomado":
+                Esperar(() => Respuestas() > respuestasAntes, 3000)
+                DllCall("OpenClipboard", "Ptr", g.Hwnd)
+                Esperar(() => false, plan["tomadoMs"])
+                DllCall("CloseClipboard")
+                Esperar(() => false, plan["esperaMs"])
+            case "segundoAlPegar":
+                Esperar(() => campo.Value != plan["texto"], 5000)
+                SendInput(plan["atajo2"])
+                Esperar(() => false, plan["esperaMs"])
+        }
+    }
+    resultado["textoFinal"] := campo.Value
+}
+
+Consola() {
+    titulo := "consola de prueba de transforms " A_TickCount
+    Run('conhost.exe cmd.exe /d /k title ' titulo ' & echo ' plan["texto"], , , &pidConhost)
+    try {
+        resultado["activa"] := 0
+        if WinWait(titulo, , 5) {
+            WinActivate(titulo)
+            resultado["activa"] := WinWaitActive(titulo, , 3) ? 1 : 0
+        }
+        A_Clipboard := plan["portapapeles"]
+        ClipWait(2)
+        Sleep(600)
+        Send("^a")
+        Sleep(300)
+        resultado["foco"] := WinActive(titulo) ? 1 : 0
+        resultado["seleccion"] := 1
+        if resultado["activa"] && resultado["foco"] {
+            Pulsar(plan["atajo"])
+            Esperar(() => false, plan["esperaMs"])
+        }
+    } finally {
+        try ProcessClose(WinGetPID(titulo))
+        ProcessClose(pidConhost)
+    }
+    resultado["textoFinal"] := ""
+}
+
+; Espera a que transforms no muestre ningún aviso, pulsa el atajo y devuelve los envíos que había antes.
+Pulsar(atajo) {
+    ; transforms deja un aviso 4 s en pantalla: el de un disparo anterior no puede contar como de este.
+    resultado["sinAvisoPrevio"] := Esperar(() => !WinExist("ahk_class tooltips_class32 ahk_pid " plan["pid"]), 6000) ? 1 : 0
+    avisos.Clear()
+    antes := Envios()
+    SendInput(atajo)
+    return antes
+}
 
 ; Espera hasta que condicion() sea verdadera o pasen ms milisegundos, juntando los avisos mientras tanto.
 Esperar(condicion, ms) {
@@ -106,6 +176,7 @@ Observar() {
 
 Envios() => ContarEventos('"evento":"envio"')
 Abortos() => ContarEventos('"evento":"abort"')
+Respuestas() => ContarEventos('"evento":"respuesta"')
 
 ContarEventos(marca) {
     if !FileExist(plan["log"])

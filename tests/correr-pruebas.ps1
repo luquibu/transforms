@@ -440,6 +440,8 @@ function Nueva-Raiz([string]$local, [switch]$ConBom, [string]$configIni) {
 
 function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
     Remove-Item (Join-Path $prueba 'listo') -ErrorAction SilentlyContinue
+    # El error que registró una instancia anterior es de su prueba: no hace fallar los disparos de esta.
+    Remove-Item (Join-Path $prueba 'errores.log') -ErrorAction SilentlyContinue
     $e = @{ TRANSFORMS_PRUEBA_DIR = $prueba }
     if ($entorno) { foreach ($n in $entorno.Keys) { $e[$n] = $entorno[$n] } }
     $p = [Diagnostics.Process]::Start((Info-Proceso @($script, $marcaProceso) $e $false))
@@ -457,8 +459,8 @@ function Parar([Diagnostics.Process]$p) {
     if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
 }
 
-function Poner-Respuesta([int]$estado, $cuerpo, [int]$pendiente = 0) {
-    $control = @{ estado = $estado; cuerpo = ($cuerpo | ConvertTo-Json -Depth 20 -Compress); pendiente = $pendiente } | ConvertTo-Json -Compress
+function Poner-Respuesta([int]$estado, $cuerpo, [int]$pendiente = 0, [int]$demora = 0) {
+    $control = @{ estado = $estado; cuerpo = ($cuerpo | ConvertTo-Json -Depth 20 -Compress); pendiente = $pendiente; demora = $demora } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $prueba 'control.json'), $control, (New-Object Text.UTF8Encoding $false))
 }
 
@@ -485,11 +487,14 @@ $script:reintentos = 0
 # Si transforms avisa que no hay texto seleccionado, su Ctrl+C no llegó a copiar porque otro proceso (el servicio del
 # portapapeles de Windows) tenía el portapapeles abierto; en ese camino no envía nada ni toca el texto, así que se
 # repite el disparo hasta dos veces. Cada repetición se cuenta en el resumen.
-function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$accion = 'atajo', [int]$esperaMs = 4000, [string]$atajo2 = '') {
+# $extra agrega campos al plan del conductor (seleccion, tomadoMs, portapapelesEsperado).
+function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$accion = 'atajo', [int]$esperaMs = 4000, [string]$atajo2 = '', [hashtable]$extra = @{}) {
     for ($intento = 1; ; $intento++) {
         $script:control = 'control-' + (Aleatorio)
-        $plan = @{ atajo = $atajo; atajo2 = $atajo2; texto = $textoAtajo; portapapeles = $control; accion = $accion
-            log = (Join-Path $prueba 'envios.log'); pid = $transforms.Id; esperaMs = $esperaMs } | ConvertTo-Json
+        $datos = @{ atajo = $atajo; atajo2 = $atajo2; texto = $textoAtajo; portapapeles = $control; accion = $accion
+            log = (Join-Path $prueba 'envios.log'); pid = $transforms.Id; esperaMs = $esperaMs }
+        foreach ($n in $extra.Keys) { $datos[$n] = $extra[$n] }
+        $plan = $datos | ConvertTo-Json
         $rutaPlan = Join-Path $prueba 'plan.json'
         $rutaResultado = Join-Path $prueba 'resultado.json'
         Remove-Item $rutaResultado -ErrorAction SilentlyContinue
@@ -909,6 +914,18 @@ try {
         Igual 16000 $agente.max_tokens 'max_tokens de agente (hereda)'
     }
 
+    # Una sección repetida en el mismo archivo es una sola: config.ini con un segundo [general] al final conserva las
+    # claves del primero y toma el valor repetido del segundo.
+    Prueba 'sin red: una sección repetida en config.ini junta sus claves' {
+        $base = [IO.File]::ReadAllText((Join-Path $raiz 'config.ini'))
+        $dir = Nueva-Raiz '' -configIni ($base + "`r`n[general]`r`neffort=high`r`n")
+        $p = Pedido-SinRed 'pulir' 'Texto de prueba.' $dir
+        Igual 0 $p.Codigo "código con [general] repetida ($($p.Errores))"
+        $c = $p.Cuerpo | ConvertFrom-Json
+        Igual 'claude-sonnet-5-5' $c.model 'model de la primera aparición'
+        Igual 'high' $c.output_config.effort 'effort de la segunda aparición'
+    }
+
     Prueba 'sin red: config.local.ini con BOM se lee igual' {
         $dir = Nueva-Raiz "[general]`r`nmodel=modelo-con-bom`r`n" -ConBom
         Igual 'modelo-con-bom' ((Pedido-SinRed 'pulir' 'Texto de prueba.' $dir).Cuerpo | ConvertFrom-Json).model 'model'
@@ -1188,7 +1205,9 @@ try {
     # Sustituto de Enviar-Http de probar.ps1, definido en el ámbito que llama a probar.ps1, que entonces no define el
     # suyo: guarda el pedido (con la clave cambiada por su SHA256) y devuelve el estado y los bytes de una respuesta del
     # proveedor de la URL para que el script termine, o los del JSON de $respuestaDePrueba.Json si una prueba lo puso, o
-    # @{ Estado = <n>; Cuerpo = '<json>' } de $respuestaDePrueba.Falla. Los bytes son UTF-8, sin un charset que los
+    # @{ Estado = <n>; Cuerpo = '<json>' } de $respuestaDePrueba.Falla; con Falla @{ SinRespuesta = $true } lanza lo que
+    # lanza HttpClient al vencer el plazo (TaskCanceledException) y con @{ SinConexion = '<mensaje>' } un error de
+    # conexión con ese mensaje. Los bytes son UTF-8, sin un charset que los
     # nombre, como los de una respuesta application/json. Invoke-RestMethod e Invoke-WebRequest lanzan: probar.ps1 no
     # tiene que llegar a la red por otro camino.
     $capturasDePrueba = New-Object System.Collections.Generic.List[object]
@@ -1209,6 +1228,8 @@ try {
         $utf8 = New-Object Text.UTF8Encoding $false
         if ($respuestaDePrueba.Falla) {
             $f = $respuestaDePrueba.Falla
+            if ($f.SinRespuesta) { throw (New-Object Threading.Tasks.TaskCanceledException) }
+            if ($f.SinConexion) { throw (New-Object Net.WebException $f.SinConexion) }
             return @{ Estado = $f.Estado; Bytes = $utf8.GetBytes([string]$f.Cuerpo) }
         }
         $json = if ($respuestaDePrueba.Json) { $respuestaDePrueba.Json }
@@ -1500,7 +1521,7 @@ try {
     # El Enviar-Http real de probar.ps1 contra un servidor de este equipo (localhost), sin pedidos a un proveedor: manda
     # los encabezados y el cuerpo, devuelve el estado y los bytes tal como llegan, también con un error y con un 2xx que
     # no es 200, y no sigue una redirección.
-    Prueba 'probar.ps1: Enviar-Http devuelve el estado y los bytes de la respuesta y no sigue redirecciones' {
+    Prueba 'probar.ps1: Enviar-Http devuelve el estado y los bytes de la respuesta, no sigue redirecciones y lanza TaskCanceledException al vencer el plazo' {
         $ast = [Management.Automation.Language.Parser]::ParseFile($probar, [ref]$null, [ref]$null)
         $def = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Enviar-Http' }, $true)
         Afirmar $def 'probar.ps1 no define Enviar-Http'
@@ -1520,6 +1541,7 @@ try {
                     $leido = (New-Object IO.StreamReader($c.Request.InputStream, [Text.Encoding]::UTF8)).ReadToEnd()
                     $vistos.Add("$ruta|$($c.Request.Headers['x-prueba'])|$leido")
                     $estado = 200; $cuerpo = '{"t":"canción"}'
+                    if ($ruta -eq '/lento') { Start-Sleep 3 }
                     switch ($ruta) {
                         '/creado' { $estado = 201 }
                         '/error' { $estado = 400; $cuerpo = '{"error":{"message":"canción inválida"}}' }
@@ -1529,7 +1551,7 @@ try {
                     $c.Response.StatusCode = $estado
                     if ($cuerpo) { $c.Response.ContentType = 'application/json' }
                     $c.Response.ContentLength64 = $b.Length
-                    $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close()
+                    try { $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close() } catch { }
                     if ($ruta -eq '/fin') { break }
                 }
             } finally { $l.Stop() }
@@ -1544,9 +1566,14 @@ try {
             }
             $utf8 = New-Object Text.UTF8Encoding $false
             $r = @{}
-            foreach ($ruta in 'utf8', 'creado', 'error', 'redir', 'fin') {
+            foreach ($ruta in 'utf8', 'creado', 'error', 'redir') {
                 $r[$ruta] = Enviar-HttpReal ($base + $ruta) @{ 'x-prueba' = 'encabezado' } $utf8.GetBytes('{"pedido":"ñ"}') 10
             }
+            $plazo = $null
+            try { Enviar-HttpReal ($base + 'lento') @{ 'x-prueba' = 'encabezado' } $utf8.GetBytes('{"pedido":"ñ"}') 1 | Out-Null } catch { $plazo = $_.Exception }
+            $cadena = @(); for ($e = $plazo; $e; $e = $e.InnerException) { $cadena += $e.GetType().Name }
+            Afirmar ($cadena -contains 'TaskCanceledException') "un plazo vencido no lanzó TaskCanceledException (lanzó: $($cadena -join ' > '))"
+            $r['fin'] = Enviar-HttpReal ($base + 'fin') @{ 'x-prueba' = 'encabezado' } $utf8.GetBytes('{"pedido":"ñ"}') 10
             $vistos = @(Receive-Job $servidor -Wait)
             Igual 200 $r['utf8'].Estado 'estado de un 200'
             Igual '{"t":"canción"}' ($utf8.GetString($r['utf8'].Bytes)) 'bytes de un application/json sin charset'
@@ -1554,7 +1581,7 @@ try {
             Igual 400 $r['error'].Estado 'estado de un 400'
             Igual '{"error":{"message":"canción inválida"}}' ($utf8.GetString($r['error'].Bytes)) 'bytes de un 400'
             Igual 302 $r['redir'].Estado 'estado de una redirección'
-            Igual '/utf8|encabezado|{"pedido":"ñ"} /creado|encabezado|{"pedido":"ñ"} /error|encabezado|{"pedido":"ñ"} /redir|encabezado|{"pedido":"ñ"} /fin|encabezado|{"pedido":"ñ"}' ($vistos -join ' ') 'pedidos que recibió el servidor (una redirección seguida pediría /destino)'
+            Igual '/utf8|encabezado|{"pedido":"ñ"} /creado|encabezado|{"pedido":"ñ"} /error|encabezado|{"pedido":"ñ"} /redir|encabezado|{"pedido":"ñ"} /lento|encabezado|{"pedido":"ñ"} /fin|encabezado|{"pedido":"ñ"}' ($vistos -join ' ') 'pedidos que recibió el servidor (una redirección seguida pediría /destino)'
         } finally { Stop-Job $servidor -ErrorAction SilentlyContinue; Remove-Job $servidor -Force -ErrorAction SilentlyContinue }
     }
 
@@ -1605,6 +1632,40 @@ try {
             $sinRed = Pedido-SinRed 'blancos' "línea uno`nlínea dos`n"
             Igual 0 $sinRed.Codigo "entrada sin red ($($sinRed.Errores))"
             Igual (Canonico ($sinRed.Cuerpo | ConvertFrom-Json)) (Canonico $cuerpo) 'cuerpo de probar.ps1 y de la entrada sin red'
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Como el atajo, sin respuesta dentro de timeout_s el motivo es "Sin respuesta en <timeout_s> s"; las otras fallas
+    # de conexión siguen diciendo "No se pudo conectar con la API" con su mensaje.
+    Prueba 'probar.ps1: sin respuesta en el plazo avisa como el atajo y una falla de conexión dice su motivo' {
+        try {
+            Escribir-LocalDelCheckout "[general]`r`ntimeout_s=7`r`n"
+            foreach ($c in @(@(@{ SinRespuesta = $true }, 'Sin respuesta en 7 s; el texto quedó como estaba.'),
+                    @(@{ SinConexion = 'No se puede resolver el nombre del host.' }, 'No se pudo conectar con la API: No se puede resolver el nombre del host.'))) {
+                $respuestaDePrueba.Falla = $c[0]
+                $capturasDePrueba.Clear()
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                Igual 1 $capturasDePrueba.Count "envíos con $($c[1])"
+                Igual $c[1] $fallo 'motivo'
+            }
+        } finally { $respuestaDePrueba.Falla = $null; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Una sección que aparece dos veces en el mismo ini es una sola, como en Agentic Manager: quedan las claves de la
+    # primera aparición y una clave repetida toma el valor de la última. probar.ps1 y la entrada sin red leen igual.
+    Prueba 'probar.ps1: una sección repetida en el config.local.ini junta sus claves como en la entrada sin red' {
+        try {
+            Escribir-LocalDelCheckout "[general]`r`nmodel=modelo-repetido`r`neffort=low`r`n[pulir]`r`nmax_tokens=4000`r`n[general]`r`neffort=high`r`n[pulir]`r`ntimeout_s=30`r`n"
+            $capturasDePrueba.Clear()
+            & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+            Igual 1 $capturasDePrueba.Count 'envíos'
+            $cuerpo = $capturasDePrueba[0].Cuerpo | ConvertFrom-Json
+            Igual 'modelo-repetido' $cuerpo.model 'model de la primera aparición de [general]'
+            Igual 'high' $cuerpo.output_config.effort 'effort repetido: el de la última aparición'
+            Igual 4000 $cuerpo.max_tokens 'max_tokens de la primera aparición de [pulir]'
+            Igual 30 $capturasDePrueba[0].TimeoutSec 'timeout_s de la segunda aparición de [pulir]'
+            Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('system', 'messages') @('x-api-key', 'content-type') $claveA
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
@@ -1828,6 +1889,100 @@ try {
             Afirmar-SinCambios $res 'pedido pendiente cancelado'
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^!s') 'RESULTADO DE PRUEBA' 'después del pedido pendiente'
+        } finally { Parar $p }
+    }
+
+    # Antes de pegar, transforms vuelve a copiar la selección: si ya no es el texto que mandó (otra parte del texto o
+    # ninguna), no pega y deja el resultado en el portapapeles. La selección cambia mientras llega la respuesta.
+    Prueba 'atajo: si la selección cambió mientras esperaba no pega y deja el resultado en el portapapeles' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            foreach ($c in @(@('otra parte del texto', @(6, 15)), @('sin selección', @(25, 25)))) {
+                Poner-Respuesta 200 (Respuesta-Anthropic) 0 1200
+                $res = Disparar $p '^!e' 'seleccion' 2500 '' @{ seleccion = $c[1]; portapapelesEsperado = 'RESULTADO DE PRUEBA' }
+                Igual $textoAtajo $res.textoFinal "$($c[0]), texto de la ventana"
+                Igual 1 $res.portapapelesEsperado "$($c[0]), portapapeles con el resultado"
+                Afirmar-Aviso $res 'Cambiaste la selección: el resultado quedó en el portapapeles.' $c[0]
+            }
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'con la selección sin cambios'
+        } finally { Parar $p }
+    }
+
+    # En una consola la segunda copia sería un Ctrl+C con la selección ya copiada, que corta lo que corre: transforms
+    # no la manda, no pega y deja el resultado en el portapapeles.
+    Prueba 'atajo: en una consola no vuelve a copiar ni pega y deja el resultado en el portapapeles' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            $res = Disparar $p '^!e' 'consola' 3000 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA' }
+            Igual 1 (@(Envios).Count) "envíos desde la consola (avisos: $($res.avisos -join ' / '))"
+            Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado'
+            Afirmar-Aviso $res 'No se pega en una consola: el resultado quedó en el portapapeles.' 'consola'
+        } finally { Parar $p }
+    }
+
+    # Esc pulsado cuando la respuesta ya llegó al transporte y todavía no se pegó también cancela.
+    Prueba 'atajo: Esc pulsado al llegar la respuesta cancela sin pegar' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic) 0 800
+            $res = Disparar $p '^!e' 'escAlResponder' 2000
+            Igual 1 (@(Envios).Count) 'envíos'
+            Afirmar-SinCambios $res 'Esc al llegar la respuesta'
+            Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc al llegar la respuesta'
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después de Esc al llegar la respuesta'
+        } finally { Parar $p }
+    }
+
+    # Después de pegar, transforms espera ESPERA_PEGADO_MS antes de devolver el portapapeles: otro atajo en ese momento
+    # guardaría el resultado como portapapeles de la persona. El atajo sigue ocupado hasta devolverlo.
+    Prueba 'atajo: otro atajo justo después de pegar encuentra el atajo ocupado' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            $res = Disparar $p '^!e' 'segundoAlPegar' 1500 '^!s'
+            Igual 1 (@(Envios).Count) "envíos (avisos: $($res.avisos -join ' / '))"
+            Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'segundo atajo después de pegar'
+            Afirmar-Aviso $res 'Ya hay un pedido en curso' 'segundo atajo después de pegar'
+        } finally { Parar $p }
+    }
+
+    # label es opcional: sin label el aviso de espera muestra el nombre de la sección.
+    Prueba 'atajo: un transform sin label muestra su sección y el atajo queda libre' {
+        Escribir-LocalDelCheckout "[sinetiqueta]`r`nhotkey=^+!F2`r`nprompt=pulir-espanol.md`r`n"
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic) 0 800
+            $res = Disparar $p '^+!{F2}'
+            Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'transform sin label'
+            Afirmar-Aviso $res 'sinetiqueta… (Esc cancela)' 'transform sin label'
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después del transform sin label'
+        } finally { Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Otra aplicación tiene el portapapeles tomado cuando transforms vuelve a copiar: el error devuelve el portapapeles,
+    # apaga Esc, quita el aviso de espera, avisa y deja el atajo libre. Con la respuesta 500 ms después de que el
+    # conductor toma el portapapeles por 1900 ms, la segunda copia falla al segundo (#ClipboardTimeout) y la devolución
+    # del portapapeles lo encuentra libre. El disparo siguiente espera a que no quede ningún aviso: un aviso de espera
+    # que no se quitó lo haría fallar.
+    Prueba 'atajo: un error después de tomar el portapapeles lo devuelve, avisa y deja el atajo libre' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic) 0 500
+            $res = Disparar $p '^!e' 'portapapelesTomado' 2500 '' @{ tomadoMs = 1900 }
+            Afirmar-SinCambios $res 'portapapeles tomado'
+            Afirmar-Aviso $res 'El atajo falló: ' 'portapapeles tomado'
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después del portapapeles tomado'
         } finally { Parar $p }
     }
 

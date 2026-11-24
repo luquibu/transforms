@@ -35,7 +35,8 @@ LeerTransforms(raiz) {
 }
 
 ; Recorta solo espacios y tabulaciones, que es lo que quita Trim sin segundo argumento; Leer-Ini de tests\probar.ps1
-; recorta lo mismo.
+; recorta lo mismo. Una sección que aparece más de una vez en el archivo es una sola, como la lee Agentic Manager:
+; quedan las claves de cada aparición y una clave repetida toma el valor de la última.
 LeerIni(ruta) {
     ini := Map()
     seccion := ""
@@ -45,7 +46,8 @@ LeerIni(ruta) {
             continue
         if RegExMatch(l, "^\[(.+)\]$", &m) {
             seccion := m[1]
-            ini[seccion] := Map()
+            if !ini.Has(seccion)
+                ini[seccion] := Map()
         } else if seccion != "" && RegExMatch(l, "^([^=]+)=(.*)$", &m)
             ini[seccion][Trim(m[1])] := Trim(m[2])
     }

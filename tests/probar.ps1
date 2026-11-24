@@ -44,7 +44,8 @@ function Nueva-Tabla() { New-Object Collections.Hashtable ([StringComparer]::Ord
 
 # Lee como LeerIni (lib\configuracion.ahk): parte el archivo en los saltos de línea, quita los retornos de carro de los
 # extremos de cada línea y recorta solo espacios y tabulaciones, como Trim de AutoHotkey. String.Trim() sin argumentos
-# quitaría también otros blancos de Unicode, como el espacio duro, y aceptaría un valor que transforms rechaza.
+# quitaría también otros blancos de Unicode, como el espacio duro, y aceptaría un valor que transforms rechaza. Una
+# sección repetida es una sola, como en LeerIni: quedan las claves de cada aparición y vale la última de una clave.
 $blancosIni = [char[]]" `t"
 function Leer-Ini([string]$ruta) {
     $ini = Nueva-Tabla; $seccion = $null
@@ -53,7 +54,7 @@ function Leer-Ini([string]$ruta) {
         if (-not $l -or $l.StartsWith(';')) { continue }
         # Las expresiones de LeerIni, donde . no toma un retorno de carro y $ también va antes de uno que termina la
         # línea: con uno suelto en el medio la línea no cuenta, y uno al final no pasa al valor.
-        if ($l -match '^\[([^\r]+)\]\r?\z') { $seccion = $Matches[1]; $ini[$seccion] = Nueva-Tabla; continue }
+        if ($l -match '^\[([^\r]+)\]\r?\z') { $seccion = $Matches[1]; if (-not $ini.ContainsKey($seccion)) { $ini[$seccion] = Nueva-Tabla }; continue }
         if ($seccion -and $l -match '^([^=]+)=([^\r]*)\r?\z') { $ini[$seccion][$Matches[1].Trim($blancosIni)] = $Matches[2].Trim($blancosIni) }
     }
     $ini
@@ -131,7 +132,8 @@ function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
             }
             @{ Uri = 'https://api.anthropic.com/v1/messages'; Encabezados = $encabezados; Cuerpo = $cuerpo }
         }
-        # OpenAI, sin probar con una clave: lo mismo que la clase OpenAI de lib\proveedores.ahk.
+        # OpenAI: lo mismo que la clase OpenAI de lib\proveedores.ahk, que dice qué se probó con una clave y qué sale de
+        # la documentación.
         'openai' {
             $cuerpo = @{
                 model             = No-Vacio $cfg 'model'
@@ -341,7 +343,12 @@ function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     $falla = $null
     try { $http = Enviar-Http $pedido.Uri $pedido.Encabezados ([Text.Encoding]::UTF8.GetBytes($cuerpo)) $pedido.TimeoutSec }
-    catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; $falla = "No se pudo conectar con la API: $(Primera-Linea $e.Message)" }
+    catch {
+        # HttpClient lanza TaskCanceledException al vencer el plazo: el motivo es el del atajo.
+        $cadena = @(); for ($e = $_.Exception; $e; $e = $e.InnerException) { $cadena += $e }
+        $falla = if (@($cadena | Where-Object { $_ -is [Threading.Tasks.TaskCanceledException] }).Count) { "Sin respuesta en $($cfg.timeout_s) s; el texto quedó como estaba." }
+        else { "No se pudo conectar con la API: $(Primera-Linea $cadena[-1].Message)" }
+    }
     # Se lanza fuera del catch y solo con el motivo.
     if ($falla) { throw $falla }
     $reloj.Stop()

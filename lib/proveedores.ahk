@@ -80,17 +80,24 @@ class Anthropic {
     }
 }
 
-; API Responses de OpenAI. Todo lo que transforms supone de ella está en esta clase: sale de la documentación
-; (developers.openai.com, leída el 2026-11-23) y no se probó con una clave. Si la calibración muestra otra cosa, se
-; corrige acá y en el bloque de OpenAI de tests\probar.ps1.
+; API Responses de OpenAI. Todo lo que transforms supone de ella está en esta clase. Probado el 2026-11-24 con una
+; clave real: un 200 trae object "response"; status fue completed, o incomplete con incomplete_details.reason
+; max_output_tokens; los items message traen phase final_answer y los items reasoning no traen phase; una respuesta
+; cortada en el mínimo de tokens puede traer solo un item reasoning, sin message; un modelo desconocido es un 404 con
+; error.code model_not_found, y un 401 cita el comienzo y el final de la clave en error.message. Sale solo de la
+; documentación (developers.openai.com, leída el 2026-11-23): la fase commentary, la parte refusal, que un mensaje sin
+; phase también es final y los códigos de 429 por falta de crédito o límite de gasto. Si una prueba muestra otra cosa,
+; se corrige acá y en el bloque de OpenAI de tests\probar.ps1.
 class OpenAI {
     static Nombre := "OpenAI"
     static Url := "https://api.openai.com/v1/responses"
-    ; Un 429 con este error.type o con uno de estos error.code es falta de crédito o límite de gasto: reintentar no sirve.
+    ; Un 429 con este error.type o con uno de estos error.code es falta de crédito o límite de gasto: reintentar no
+    ; sirve (de la documentación).
     static TipoSinCredito := "insufficient_quota"
     static CodigosSinCredito := ["credit_balance_exhausted", "project_spend_limit_exceeded",
         "organization_spend_limit_exceeded", "organization_usage_limit_exceeded"]
-    ; Fase de los mensajes de la respuesta final; un mensaje sin fase también lo es (229.md, inferido del esquema).
+    ; Fase de los mensajes de la respuesta final, la que trajeron las respuestas probadas; un mensaje sin fase
+    ; también lo es (229.md, inferido del esquema).
     static FaseFinal := "final_answer"
 
     ; max_output_tokens incluye el razonamiento. store: false evita que OpenAI guarde la respuesta (por defecto, 30 días).

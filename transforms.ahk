@@ -11,9 +11,20 @@
 
 ; Tiempo que se espera antes de restaurar el portapapeles: algunas apps (Teams) leen el pegado con demora.
 ESPERA_PEGADO_MS := 400
+; Tiempo que se espera la segunda copia de la selección, antes de pegar. Medido el 2026-11-24: la copia llegó al
+; portapapeles en 32 ms o menos en un Edit y en un RichEdit, con 30 caracteres y con un millón seleccionados. Sin
+; selección no llega nada, y esta es la demora del aviso.
+ESPERA_SEGUNDA_COPIA_MS := 500
+; Clases de las ventanas de consola, medidas el 2026-11-24: la consola de Windows (conhost), Windows Terminal y mintty
+; (la de Git Bash). Ahí la segunda copia sería un Ctrl+C sin selección, que corta lo que corre.
+CLASES_CONSOLA := ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty"]
 
 SplitPath(A_LineFile, , &Raiz)
+; Desde que un atajo toma el portapapeles hasta que lo devuelve: otro atajo en ese tiempo guardaría como portapapeles de
+; la persona lo que este dejó en él.
 Ocupado := false
+; Esc cancela el pedido en curso: está activo desde el envío hasta que se decide pegar.
+EscActivo := false
 
 A_IconTip := "Transforms"
 A_TrayMenu.Delete()
@@ -36,11 +47,12 @@ CargarTransforms() {
     }
 }
 
-; Copia la selección, la manda al modelo y pega el resultado. Ante cualquier falla deja el texto y el portapapeles como estaban.
+; Copia la selección, la manda al modelo y pega el resultado. Ante cualquier falla, también un error que no se
+; previó, devuelve el portapapeles, apaga Esc, quita el aviso de espera y avisa; el texto queda como estaba.
 Transformar(cfg, *) {
-    global Ocupado, Cancelado
+    global Ocupado, EscActivo
     if Ocupado {
-        Avisar("Ya hay un pedido en curso; Esc lo cancela.")
+        Avisar(EscActivo ? "Ya hay un pedido en curso; Esc lo cancela." : "Ya hay un pedido en curso.")
         return
     }
     ; La clave se lee en cada pedido y primero del registro: el entorno del proceso es el del arranque (también después
@@ -53,35 +65,51 @@ Transformar(cfg, *) {
         return
     }
 
-    guardado := ClipboardAll()
+    Ocupado := true
+    aviso := ""
+    try {
+        guardado := ClipboardAll()
+        quedaResultado := false
+        try
+            aviso := CopiarYPegar(cfg, clave, &quedaResultado)
+        catch as e
+            aviso := FallaDelAtajo(e)
+        try Hotkey("Esc", "Off")
+        EscActivo := false
+        ToolTip()
+        if !quedaResultado
+            A_Clipboard := guardado
+    } catch as e
+        aviso := FallaDelAtajo(e)
+    finally
+        Ocupado := false
+    if aviso != ""
+        Avisar(aviso)
+}
+
+; Copia la selección, la manda y pega el resultado si la selección sigue siendo el texto que se mandó. Devuelve el aviso
+; que hay que mostrar, o "" si pegó (después de ESPERA_PEGADO_MS). quedaResultado queda en true si el resultado quedó en
+; el portapapeles en lugar de pegarse. Un Esc antes de pegar cancela, aunque la respuesta ya haya llegado.
+CopiarYPegar(cfg, clave, &quedaResultado) {
+    global Cancelado, EscActivo
     A_Clipboard := ""
     Send("^c")
-    if !ClipWait(1) || Trim(A_Clipboard, " `t`r`n") = "" {
-        A_Clipboard := guardado
-        Avisar("No hay texto seleccionado.")
-        return
-    }
+    if !ClipWait(1) || Trim(A_Clipboard, " `t`r`n") = ""
+        return "No hay texto seleccionado."
     texto := StrReplace(A_Clipboard, "`r`n", "`n")
     ventana := WinExist("A")
 
-    Ocupado := true
     Cancelado := false
     SetTimer(OcultarAviso, 0)
-    ToolTip(cfg["label"] "… (Esc cancela)")
+    ; label es opcional: sin label el aviso muestra el nombre de la sección.
+    ToolTip(cfg.Get("label", cfg["transform"]) "… (Esc cancela)")
     Hotkey("Esc", Cancelar, "On")
+    EscActivo := true
     try
         resultado := Pedir(cfg, clave, texto)
     catch as e
-        falla := e.Message
-    Hotkey("Esc", "Off")
+        return e.Message
     ToolTip()
-    Ocupado := false
-
-    if IsSet(falla) {
-        A_Clipboard := guardado
-        Avisar(falla)
-        return
-    }
 
     ; El modelo no conserva los espacios y saltos de línea de los bordes; se reponen los de la selección.
     RegExMatch(texto, "^\s*", &inicio)
@@ -89,23 +117,59 @@ Transformar(cfg, *) {
     resultado := inicio[0] Trim(StrReplace(resultado, "`r`n", "`n"), " `t`n") fin[0]
     resultado := StrReplace(resultado, "`n", "`r`n")
 
+    motivo := ""
     if !WinActive(ventana) {
         try {
             WinActivate(ventana)
             activa := WinWaitActive(ventana, , 1)
         } catch
             activa := false
-        if !activa {
-            A_Clipboard := resultado
-            Avisar("Cambiaste de ventana: el resultado quedó en el portapapeles.")
-            return
-        }
+        if !activa
+            motivo := "Cambiaste de ventana: el resultado quedó en el portapapeles."
     }
-    A_Clipboard := resultado
-    Send("^v")
+    if motivo = "" && EsConsola(ventana)
+        motivo := "No se pega en una consola: el resultado quedó en el portapapeles."
+    if motivo = "" && !MismaSeleccion(texto)
+        motivo := "Cambiaste la selección: el resultado quedó en el portapapeles."
+
+    ; Un Esc atendido hasta acá cancela; desde acá ya no se atiende, y nada interrumpe el pegado.
+    Critical("On")
+    try {
+        if Cancelado
+            return "Cancelado; el texto quedó como estaba."
+        try Hotkey("Esc", "Off")
+        EscActivo := false
+        A_Clipboard := resultado
+        if motivo != "" {
+            quedaResultado := true
+            return motivo
+        }
+        Send("^v")
+    } finally
+        Critical("Off")
     Sleep(ESPERA_PEGADO_MS)
-    A_Clipboard := guardado
+    return ""
 }
+
+; Vuelve a copiar la selección y dice si sigue siendo el texto que se mandó. Sin selección no llega nada al
+; portapapeles en ESPERA_SEGUNDA_COPIA_MS.
+MismaSeleccion(texto) {
+    A_Clipboard := ""
+    Send("^c")
+    return ClipWait(ESPERA_SEGUNDA_COPIA_MS / 1000) && StrReplace(A_Clipboard, "`r`n", "`n") == texto
+}
+
+EsConsola(ventana) {
+    try clase := WinGetClass(ventana)
+    catch
+        return false
+    for c in CLASES_CONSOLA
+        if clase == c
+            return true
+    return false
+}
+
+FallaDelAtajo(e) => "El atajo falló: " PrimeraLinea(e.Message) "; el texto quedó como estaba."
 
 Cancelar(*) {
     global Cancelado

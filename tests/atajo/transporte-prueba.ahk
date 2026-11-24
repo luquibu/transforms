@@ -4,7 +4,9 @@
 ; Cada envío se agrega como una línea JSON a <carpeta>\envios.log: método, URL, encabezados y cuerpo. El valor de
 ; x-api-key y de Authorization nunca se registra: queda su SHA256 ("sha256:<hex>", con "Bearer " delante si lo tenía).
 ; La respuesta sale de <carpeta>\control.json, que se lee en cada envío: {"estado": 200, "cuerpo": "<json>",
-; "pendiente": 0}. Con "pendiente": 1 el pedido no termina hasta que lo aborten, y Abort agrega {"evento": "abort"}.
+; "pendiente": 0, "demora": 0}. Con "pendiente": 1 el pedido no termina hasta que lo aborten, y Abort agrega
+; {"evento": "abort"}. Con "demora": <ms> la respuesta, ya lista, agrega {"evento": "respuesta"} y tarda esos ms más en
+; llegar: el conductor actúa en ese momento (cambia la selección, pulsa Esc, toma el portapapeles).
 ; Cada envío registra también redirecciones: 1 o 0 según el último valor de Option[6] (WinHttpRequestOption_EnableRedirects),
 ; o "sin fijar" si nadie lo fijó.
 ; La carpeta es la de TRANSFORMS_PRUEBA_DIR, o la que recibe el constructor junto con una respuesta fija.
@@ -46,13 +48,22 @@ class TransportePrueba {
         this.estado := control["estado"]
         this.respuesta := control["cuerpo"]
         this.pendiente := control.Get("pendiente", 0)
+        this.demora := control.Get("demora", 0)
         this.envios++
         this.ultimo := Map("evento", "envio", "metodo", this.metodo, "url", this.url, "encabezados", this.encabezados,
             "cuerpo", Utf8Text(cuerpo), "redirecciones", this.Redirecciones)
         this.Registrar(this.ultimo)
     }
 
-    WaitForResponse(segundos) => !this.pendiente
+    WaitForResponse(segundos) {
+        if !this.pendiente && this.demora > 0 {
+            demora := this.demora
+            this.demora := 0
+            this.Registrar(Map("evento", "respuesta"))
+            Sleep(demora)
+        }
+        return !this.pendiente
+    }
 
     Abort() {
         this.pendiente := 0
