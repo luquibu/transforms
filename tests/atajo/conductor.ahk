@@ -20,13 +20,22 @@
 ; Las acciones que siguen usan "demora" del transporte de prueba: actúan cuando la respuesta ya está lista y todavía no
 ; llegó a transforms (el evento "respuesta" del log), y después esperan esperaMs.
 ;   seleccion          cambia la selección del Edit a plan["seleccion"] ([inicio, fin], en caracteres).
-;   escAlResponder     pulsa Esc.
 ;   portapapelesTomado toma el portapapeles durante tomadoMs, como otra aplicación que lo tiene abierto.
+; Las demás:
+;   escEnSegundaCopia  dispara y, cuando al Edit le llega el segundo Ctrl+C de transforms (la segunda copia de la
+;                      selección, después de que llegó la respuesta), pulsa Esc y recién después hace la copia. Después
+;                      espera esperaMs.
 ;   segundoAlPegar     dispara, espera a que el texto cambie y dispara atajo2 enseguida; después espera esperaMs.
-;   consola            en lugar del Edit usa una consola (conhost con cmd) que muestra el texto, selecciona todo con
-;                      Ctrl+A y dispara; espera esperaMs y cierra la consola. textoFinal queda vacío.
-; Si el plan trae portapapelesEsperado, el resultado dice si el portapapeles terminó con ese texto
-; (portapapelesEsperado, 1 o 0), también sin su contenido.
+;   consola            en lugar del Edit usa la consola de título plan["tituloConsola"], que abre y cierra
+;                      correr-pruebas.ps1: selecciona todo con Ctrl+A, dispara y espera esperaMs. textoFinal queda
+;                      vacío.
+; Opciones del plan:
+;   portapapelesEsperado  el resultado dice si el portapapeles terminó con ese texto (portapapelesEsperado, 1 o 0),
+;                         también sin su contenido; en la consola, sin los blancos de los bordes.
+;   copiaLentaMs          el Edit no copia con Ctrl+C: deja el texto seleccionado en el portapapeles esos ms después,
+;                         como una aplicación lenta.
+;   escPropio             al final pulsa Esc y el resultado dice si llegó a la ventana del conductor (escRecibido, 1 o
+;                         0): no llega si transforms sigue atendiendo Esc.
 
 portapapelesInicial := ClipboardAll()
 OnExit((*) => (A_Clipboard := portapapelesInicial, 0))
@@ -41,8 +50,10 @@ if plan["accion"] = "consola"
 else
     Ventana()
 resultado["portapapelesIgual"] := A_Clipboard == plan["portapapeles"] ? 1 : 0
+; En la consola, transforms repone alrededor del resultado los bordes de la selección, que la consola decide (un salto
+; de línea al final o no): se compara sin los espacios ni saltos de línea de los bordes.
 if plan.Has("portapapelesEsperado")
-    resultado["portapapelesEsperado"] := A_Clipboard == plan["portapapelesEsperado"] ? 1 : 0
+    resultado["portapapelesEsperado"] := (plan["accion"] = "consola" ? Trim(A_Clipboard, " `t`r`n") : A_Clipboard) == plan["portapapelesEsperado"] ? 1 : 0
 for aviso in avisos
     resultado["avisos"].Push(aviso)
 FileAppend(Json.Dump(resultado), A_Args[2], "UTF-8-RAW")
@@ -51,6 +62,10 @@ ExitApp(0)
 Ventana() {
     g := Gui("+AlwaysOnTop", "Prueba de transforms")
     campo := g.AddEdit("w500", plan["texto"])
+    estado := {esc: false, copias: 0, escEnviado: false}
+    g.OnEvent("Escape", (*) => estado.esc := true)
+    if plan.Has("copiaLentaMs")
+        OnMessage(0x100, CopiaLenta)  ; WM_KEYDOWN
     g.Show()
     WinActivate("ahk_id " g.Hwnd)
     resultado["activa"] := WinWaitActive("ahk_id " g.Hwnd, , 3) ? 1 : 0
@@ -63,8 +78,11 @@ Ventana() {
     resultado["foco"] := (WinActive("ahk_id " g.Hwnd) && ControlGetFocus("ahk_id " g.Hwnd) = campo.Hwnd) ? 1 : 0
     resultado["seleccion"] := EditGetSelectedText(campo) == plan["texto"] ? 1 : 0
     if resultado["activa"] && resultado["foco"] && resultado["seleccion"] {
-        antes := Pulsar(plan["atajo"])
+        ; Antes de pulsar: con la respuesta inmediata, el evento ya puede estar en el log cuando Pulsar vuelve.
         respuestasAntes := Respuestas()
+        if plan["accion"] = "escEnSegundaCopia"
+            OnMessage(0x100, EscEnSegundaCopia)  ; WM_KEYDOWN
+        antes := Pulsar(plan["atajo"])
         switch plan["accion"] {
             case "atajo":
                 fin := A_TickCount + plan["esperaMs"]
@@ -97,9 +115,9 @@ Ventana() {
                 Esperar(() => Respuestas() > respuestasAntes, 3000)
                 SendMessage(0xB1, plan["seleccion"][1], plan["seleccion"][2], campo)
                 Esperar(() => false, plan["esperaMs"])
-            case "escAlResponder":
-                Esperar(() => Respuestas() > respuestasAntes, 3000)
-                SendInput("{Esc}")
+            case "escEnSegundaCopia":
+                Esperar(() => estado.escEnviado, 5000)
+                resultado["escEnviado"] := estado.escEnviado ? 1 : 0
                 Esperar(() => false, plan["esperaMs"])
             case "portapapelesTomado":
                 Esperar(() => Respuestas() > respuestasAntes, 3000)
@@ -112,33 +130,61 @@ Ventana() {
                 SendInput(plan["atajo2"])
                 Esperar(() => false, plan["esperaMs"])
         }
+        if plan.Get("escPropio", 0) {
+            SendInput("{Esc}")
+            Esperar(() => estado.esc, 1000)
+            resultado["escRecibido"] := estado.esc ? 1 : 0
+        }
     }
     resultado["textoFinal"] := campo.Value
+
+    ; Con OnClipboardChange (pulsar Esc al segundo vaciado del portapapeles) una corrida del 2026-11-24 no vio el segundo
+    ; vaciado y no pulsó Esc; el Ctrl+C llega siempre al Edit. Esc no se pulsa acá, con el Ctrl de transforms todavía
+    ; abajo: el conductor se queda con la tecla, pulsa Esc cuando transforms terminó de mandar Ctrl+C y después deja la
+    ; copia en el portapapeles, así transforms atiende Esc antes de ver la copia.
+    EscEnSegundaCopia(wParam, lParam, msg, hwnd) {
+        if estado.escEnviado || hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
+            return
+        estado.copias += 1
+        if estado.copias < 2
+            return
+        estado.escEnviado := true
+        SetTimer(EscYCopia, -50)
+        return 0
+    }
+
+    EscYCopia() {
+        SendInput("{Esc}")
+        Sleep(150)
+        A_Clipboard := EditGetSelectedText(campo)
+    }
+
+    CopiaLenta(wParam, lParam, msg, hwnd) {
+        if hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
+            return
+        seleccionado := EditGetSelectedText(campo)
+        SetTimer(() => A_Clipboard := seleccionado, -plan["copiaLentaMs"])
+        return 0
+    }
 }
 
 Consola() {
-    titulo := "consola de prueba de transforms " A_TickCount
-    Run('conhost.exe cmd.exe /d /k title ' titulo ' & echo ' plan["texto"], , , &pidConhost)
-    try {
-        resultado["activa"] := 0
-        if WinWait(titulo, , 5) {
-            WinActivate(titulo)
-            resultado["activa"] := WinWaitActive(titulo, , 3) ? 1 : 0
-        }
-        A_Clipboard := plan["portapapeles"]
-        ClipWait(2)
-        Sleep(600)
-        Send("^a")
-        Sleep(300)
-        resultado["foco"] := WinActive(titulo) ? 1 : 0
-        resultado["seleccion"] := 1
-        if resultado["activa"] && resultado["foco"] {
-            Pulsar(plan["atajo"])
-            Esperar(() => false, plan["esperaMs"])
-        }
-    } finally {
-        try ProcessClose(WinGetPID(titulo))
-        ProcessClose(pidConhost)
+    titulo := plan["tituloConsola"]
+    resultado["activa"] := 0
+    if WinWait(titulo, , 5) {
+        WinActivate(titulo)
+        resultado["activa"] := WinWaitActive(titulo, , 3) ? 1 : 0
+    }
+    A_Clipboard := plan["portapapeles"]
+    ClipWait(2)
+    Sleep(600)
+    Send("^a")
+    Sleep(300)
+    resultado["foco"] := WinActive(titulo) ? 1 : 0
+    resultado["seleccion"] := 1
+    if resultado["activa"] && resultado["foco"] {
+        Pulsar(plan["atajo"])
+        Esperar(() => false, plan["esperaMs"])
     }
     resultado["textoFinal"] := ""
 }

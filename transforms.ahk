@@ -11,10 +11,11 @@
 
 ; Tiempo que se espera antes de restaurar el portapapeles: algunas apps (Teams) leen el pegado con demora.
 ESPERA_PEGADO_MS := 400
-; Tiempo que se espera la segunda copia de la selección, antes de pegar. Medido el 2026-11-24: la copia llegó al
-; portapapeles en 32 ms o menos en un Edit y en un RichEdit, con 30 caracteres y con un millón seleccionados. Sin
-; selección no llega nada, y esta es la demora del aviso.
-ESPERA_SEGUNDA_COPIA_MS := 500
+; Tiempo que se espera cada copia de la selección: la primera y la segunda, antes de pegar. Las dos esperan lo mismo:
+; una aplicación que pasa la primera también pasa la segunda. Medido el 2026-11-24: la copia llegó al portapapeles en
+; 32 ms o menos en un Edit y en un RichEdit, con 30 caracteres y con un millón seleccionados. Sin selección no llega
+; nada, y este segundo es la demora del aviso.
+ESPERA_COPIA_MS := 1000
 ; Clases de las ventanas de consola, medidas el 2026-11-24: la consola de Windows (conhost), Windows Terminal y mintty
 ; (la de Git Bash). Ahí la segunda copia sería un Ctrl+C sin selección, que corta lo que corre.
 CLASES_CONSOLA := ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty"]
@@ -94,7 +95,7 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     global Cancelado, EscActivo
     A_Clipboard := ""
     Send("^c")
-    if !ClipWait(1) || Trim(A_Clipboard, " `t`r`n") = ""
+    if !ClipWait(ESPERA_COPIA_MS / 1000) || Trim(A_Clipboard, " `t`r`n") = ""
         return "No hay texto seleccionado."
     texto := StrReplace(A_Clipboard, "`r`n", "`n")
     ventana := WinExist("A")
@@ -152,11 +153,11 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
 }
 
 ; Vuelve a copiar la selección y dice si sigue siendo el texto que se mandó. Sin selección no llega nada al
-; portapapeles en ESPERA_SEGUNDA_COPIA_MS.
+; portapapeles en ESPERA_COPIA_MS.
 MismaSeleccion(texto) {
     A_Clipboard := ""
     Send("^c")
-    return ClipWait(ESPERA_SEGUNDA_COPIA_MS / 1000) && StrReplace(A_Clipboard, "`r`n", "`n") == texto
+    return ClipWait(ESPERA_COPIA_MS / 1000) && StrReplace(A_Clipboard, "`r`n", "`n") == texto
 }
 
 EsConsola(ventana) {

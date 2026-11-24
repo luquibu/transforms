@@ -18,7 +18,8 @@ sesiones de Windows distintas.
 Las claves son centinelas que se generan en cada corrida y nunca se imprimen ni se guardan en archivos: se comparan por
 SHA256. Las pruebas escriben centinelas en TRANSFORMS_API_KEY de HKCU\Environment y nunca reemplazan ni borran un
 valor que no escribió la corrida: si al empezar la variable existe, no corren. Mientras corren no hay que usar el
-teclado ni el mouse. El portapapeles vuelve a tener, después de cada atajo, lo que tenía antes.
+teclado ni el mouse. Al terminar la corrida, también si una prueba falla, el portapapeles vuelve a tener lo que tenía al
+empezar: tests\guardar-portapapeles.ahk lo guarda en memoria y lo devuelve después de parar transforms.
 
 Cada corrida anota lo que crea en un registro propio, un JSON en %LOCALAPPDATA%\transforms-correr-pruebas: su carpeta
 temporal, cada proceso que arranca con su PID y su momento de inicio, el SHA256 de cada centinela que escribe, la
@@ -185,6 +186,7 @@ function Quitar-Clave() {
 $script:dirRegistros = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'transforms-correr-pruebas'
 $script:procesos = New-Object System.Collections.Generic.List[object]
 $script:inicios = @{}
+$script:rutas = @{}
 
 function Nuevo-Registro([string]$id) {
     [ordered]@{ id = $id; entorno = 'Environment'; temporales = (New-Object Collections.Generic.List[string]); procesos = @()
@@ -198,7 +200,7 @@ function Inicio-DeProceso($p) { try { [string]$p.StartTime.ToFileTimeUtc() } cat
 function Guardar-Registro() {
     $r = $script:registro
     $r.procesos = @(foreach ($p in $script:procesos) {
-            if (-not $p.HasExited -and $script:inicios.ContainsKey($p.Id)) { [ordered]@{ id = $p.Id; inicio = $script:inicios[$p.Id]; ruta = $ahk } }
+            if (-not $p.HasExited -and $script:inicios.ContainsKey($p.Id)) { [ordered]@{ id = $p.Id; inicio = $script:inicios[$p.Id]; ruta = $script:rutas[$p.Id] } }
         })
     $tmp = "$($script:rutaRegistro).tmp"
     # Flush($true) lleva el .tmp al disco antes de que reemplace al registro: sin eso, un corte de luz puede dejar un
@@ -218,6 +220,9 @@ function Anotar-Proceso([Diagnostics.Process]$p) {
     $script:procesos.Add($p)
     $inicio = Inicio-DeProceso $p
     if ($inicio) { $script:inicios[$p.Id] = $inicio }
+    # El ejecutable de cada proceso: AutoHotkey, o la consola (conhost y powershell) de la prueba de la consola.
+    $script:rutas[$p.Id] = $(try { $p.Path } catch { $null })
+    if (-not $script:rutas[$p.Id]) { $script:rutas[$p.Id] = $ahk }
     Guardar-Registro
 }
 
@@ -440,7 +445,7 @@ function Nueva-Raiz([string]$local, [switch]$ConBom, [string]$configIni) {
 
 function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
     Remove-Item (Join-Path $prueba 'listo') -ErrorAction SilentlyContinue
-    # El error que registró una instancia anterior es de su prueba: no hace fallar los disparos de esta.
+    # El error que registró una instancia anterior ya hizo fallar su prueba (Cerrar-Transforms).
     Remove-Item (Join-Path $prueba 'errores.log') -ErrorAction SilentlyContinue
     $e = @{ TRANSFORMS_PRUEBA_DIR = $prueba }
     if ($entorno) { foreach ($n in $entorno.Keys) { $e[$n] = $entorno[$n] } }
@@ -457,6 +462,15 @@ function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
 
 function Parar([Diagnostics.Process]$p) {
     if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit(5000) | Out-Null }
+}
+
+# Para la instancia de transforms de una prueba del atajo y hace fallar la prueba si registró un error en errores.log,
+# también uno posterior al último disparo.
+function Cerrar-Transforms([Diagnostics.Process]$p) {
+    $errores = Join-Path $prueba 'errores.log'
+    $texto = if (Test-Path $errores) { [IO.File]::ReadAllText($errores) }
+    Parar $p
+    if ($null -ne $texto) { throw "transforms registró un error: $texto" }
 }
 
 function Poner-Respuesta([int]$estado, $cuerpo, [int]$pendiente = 0, [int]$demora = 0) {
@@ -610,8 +624,19 @@ try {
 $prueba = Join-Path $temporal 'atajo'
 New-Item -ItemType Directory $prueba -Force | Out-Null
 $envOriginal = $env:TRANSFORMS_API_KEY
+$script:guardian = $null
+$senalPortapapeles = Join-Path $temporal 'devolver-portapapeles'
 
 try {
+    # El portapapeles de la persona se guarda una vez y vuelve al final de la corrida (ver el finally de abajo).
+    $listoPortapapeles = Join-Path $temporal 'portapapeles-guardado'
+    $script:guardian = [Diagnostics.Process]::Start((Info-Proceso @((Join-Path $PSScriptRoot 'guardar-portapapeles.ahk'), $PID, $senalPortapapeles, $listoPortapapeles, $marcaProceso) $null $false))
+    Anotar-Proceso $script:guardian
+    $limite = (Get-Date).AddSeconds(10)
+    while (-not (Test-Path $listoPortapapeles)) {
+        if ($script:guardian.HasExited -or (Get-Date) -gt $limite) { throw 'tests\guardar-portapapeles.ahk no guardó el portapapeles.' }
+        Start-Sleep -Milliseconds 100
+    }
     # tests\salidas se reemplaza por una carpeta marcada con el id de la corrida: probar.ps1 escribe ahí durante las
     # pruebas.
     $script:registro.salidas = $salidas; $script:registro.guardadas = $salidasGuardadas
@@ -1844,7 +1869,7 @@ try {
                 Igual $ref.cuerpo $envio.cuerpo "cuerpo de [$($t[0])] contra $commitBase"
                 Afirmar-IgualSinRed $envio $t[0] $claveA
             }
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
 
     Prueba 'atajo: max_tokens, refusal y sin texto avisan y dejan el texto y el portapapeles; la clave se relee del registro' {
@@ -1866,7 +1891,7 @@ try {
             $res = Disparar $p '^!e'
             Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'con la clave nueva'
             Igual ('sha256:' + (Sha256 $claveNueva)) (Encabezado (@(Envios)[-1]) 'x-api-key') 'SHA256 de x-api-key después de cambiar el registro'
-        } finally { Poner-Clave $claveA; Parar $p }
+        } finally { Poner-Clave $claveA; Cerrar-Transforms $p }
     }
 
     Prueba 'atajo: Esc cancela, un pedido pendiente no admite otro y después se puede volver a pegar' {
@@ -1889,7 +1914,20 @@ try {
             Afirmar-SinCambios $res 'pedido pendiente cancelado'
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^!s') 'RESULTADO DE PRUEBA' 'después del pedido pendiente'
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
+    }
+
+    # Las dos copias de la selección esperan lo mismo: una aplicación que tarda 700 ms en dejar la copia en el
+    # portapapeles pasa la primera y también la segunda, y transforms pega.
+    Prueba 'atajo: con una copia que tarda 700 ms pega igual' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            $res = Disparar $p '^!e' 'atajo' 5000 '' @{ copiaLentaMs = 700 }
+            Igual 1 (@(Envios).Count) "envíos (avisos: $($res.avisos -join ' / '))"
+            Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'copia lenta'
+        } finally { Cerrar-Transforms $p }
     }
 
     # Antes de pegar, transforms vuelve a copiar la selección: si ya no es el texto que mandó (otra parte del texto o
@@ -1907,36 +1945,63 @@ try {
             }
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'con la selección sin cambios'
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
 
     # En una consola la segunda copia sería un Ctrl+C con la selección ya copiada, que corta lo que corre: transforms
-    # no la manda, no pega y deja el resultado en el portapapeles.
+    # no la manda, no pega y deja el resultado en el portapapeles. La consola corre un PowerShell que escribe un archivo
+    # si recibe Ctrl+C sin selección (medido el 2026-11-24: con la selección, Ctrl+C copia y no lo corta). La prueba
+    # abre la consola, la anota en el registro de la corrida (conhost y su PowerShell) y la cierra.
     Prueba 'atajo: en una consola no vuelve a copiar ni pega y deja el resultado en el portapapeles' {
+        $dirConsola = Join-Path $temporal ('consola-' + (Aleatorio))
+        New-Item -ItemType Directory $dirConsola | Out-Null
+        $guion = Join-Path $dirConsola 'consola.ps1'
+        $marcaCtrlC = Join-Path $dirConsola 'recibio-ctrl-c'
+        [IO.File]::WriteAllText($guion, "param([string]`$Titulo, [string]`$Marca, [string]`$Texto)`r`n`$Host.UI.RawUI.WindowTitle = `$Titulo`r`nWrite-Host `$Texto`r`ntry { while (`$true) { Start-Sleep -Milliseconds 200 } }`r`nfinally { [IO.File]::WriteAllText(`$Marca, 'Ctrl+C') }`r`n", (New-Object Text.UTF8Encoding $true))
+        $titulo = 'consola de prueba de transforms ' + (Aleatorio)
+        $consolas = New-Object Collections.Generic.List[object]
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
+            $conhost = Start-Process conhost.exe -ArgumentList (Argumentos @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guion, '-Titulo', $titulo, '-Marca', $marcaCtrlC, '-Texto', $textoAtajo)) -PassThru
+            $consolas.Add($conhost); Anotar-Proceso $conhost
+            $limite = (Get-Date).AddSeconds(10)
+            do {
+                Start-Sleep -Milliseconds 200
+                $hijo = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($conhost.Id) AND Name='powershell.exe'" | Select-Object -First 1
+            } while (-not $hijo -and (Get-Date) -lt $limite)
+            Afirmar $hijo 'la consola de prueba no arrancó su PowerShell'
+            $ps = Get-Process -Id $hijo.ProcessId
+            $consolas.Add($ps); Anotar-Proceso $ps
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            $res = Disparar $p '^!e' 'consola' 3000 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA' }
+            $res = Disparar $p '^!e' 'consola' 3000 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA'; tituloConsola = $titulo }
             Igual 1 (@(Envios).Count) "envíos desde la consola (avisos: $($res.avisos -join ' / '))"
-            Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado'
+            Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado, sin los blancos de los bordes de la selección'
             Afirmar-Aviso $res 'No se pega en una consola: el resultado quedó en el portapapeles.' 'consola'
-        } finally { Parar $p }
+            Start-Sleep -Milliseconds 500
+            Afirmar (-not (Test-Path $marcaCtrlC)) 'la consola recibió un Ctrl+C sin selección: transforms volvió a copiar en ella'
+        } finally {
+            # Primero el PowerShell y después su conhost.
+            for ($i = $consolas.Count - 1; $i -ge 0; $i--) { Parar $consolas[$i] }
+            Cerrar-Transforms $p
+        }
     }
 
-    # Esc pulsado cuando la respuesta ya llegó al transporte y todavía no se pegó también cancela.
-    Prueba 'atajo: Esc pulsado al llegar la respuesta cancela sin pegar' {
+    # Un Esc pulsado después de que llegó la respuesta, mientras transforms vuelve a copiar la selección antes de pegar,
+    # también cancela: el conductor lo pulsa cuando al Edit le llega el segundo Ctrl+C de transforms.
+    Prueba 'atajo: Esc pulsado durante la segunda copia, con la respuesta ya llegada, cancela sin pegar' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
-            Poner-Respuesta 200 (Respuesta-Anthropic) 0 800
-            $res = Disparar $p '^!e' 'escAlResponder' 2000
-            Igual 1 (@(Envios).Count) 'envíos'
-            Afirmar-SinCambios $res 'Esc al llegar la respuesta'
-            Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc al llegar la respuesta'
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después de Esc al llegar la respuesta'
-        } finally { Parar $p }
+            $res = Disparar $p '^!e' 'escEnSegundaCopia' 2000
+            Igual 1 $res.escEnviado 'Esc pulsado en la segunda copia'
+            Igual 1 (@(Envios).Count) 'envíos'
+            Afirmar-SinCambios $res 'Esc en la segunda copia'
+            Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc en la segunda copia'
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después de Esc en la segunda copia'
+        } finally { Cerrar-Transforms $p }
     }
 
     # Después de pegar, transforms espera ESPERA_PEGADO_MS antes de devolver el portapapeles: otro atajo en ese momento
@@ -1950,7 +2015,7 @@ try {
             Igual 1 (@(Envios).Count) "envíos (avisos: $($res.avisos -join ' / '))"
             Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'segundo atajo después de pegar'
             Afirmar-Aviso $res 'Ya hay un pedido en curso' 'segundo atajo después de pegar'
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
 
     # label es opcional: sin label el aviso de espera muestra el nombre de la sección.
@@ -1965,25 +2030,26 @@ try {
             Afirmar-Aviso $res 'sinetiqueta… (Esc cancela)' 'transform sin label'
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después del transform sin label'
-        } finally { Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue; Cerrar-Transforms $p }
     }
 
     # Otra aplicación tiene el portapapeles tomado cuando transforms vuelve a copiar: el error devuelve el portapapeles,
-    # apaga Esc, quita el aviso de espera, avisa y deja el atajo libre. Con la respuesta 500 ms después de que el
-    # conductor toma el portapapeles por 1900 ms, la segunda copia falla al segundo (#ClipboardTimeout) y la devolución
-    # del portapapeles lo encuentra libre. El disparo siguiente espera a que no quede ningún aviso: un aviso de espera
-    # que no se quitó lo haría fallar.
+    # apaga Esc, avisa y deja el atajo libre. Con la respuesta 500 ms después de que el conductor toma el portapapeles
+    # por 1900 ms, la segunda copia falla al segundo (#ClipboardTimeout) y la devolución del portapapeles lo encuentra
+    # libre. Después del aviso el conductor pulsa Esc en su ventana: le llega solo si transforms dejó de atenderlo. Que
+    # se quitó el aviso de espera no se ve: Avisar usa el mismo tooltip.
     Prueba 'atajo: un error después de tomar el portapapeles lo devuelve, avisa y deja el atajo libre' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic) 0 500
-            $res = Disparar $p '^!e' 'portapapelesTomado' 2500 '' @{ tomadoMs = 1900 }
+            $res = Disparar $p '^!e' 'portapapelesTomado' 2500 '' @{ tomadoMs = 1900; escPropio = 1 }
             Afirmar-SinCambios $res 'portapapeles tomado'
             Afirmar-Aviso $res 'El atajo falló: ' 'portapapeles tomado'
+            Igual 1 $res.escRecibido 'Esc en la ventana del conductor después del error (transforms sigue atendiendo Esc)'
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^!e') 'RESULTADO DE PRUEBA' 'después del portapapeles tomado'
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
 
     $combinaciones = New-Object System.Collections.Generic.List[object]
@@ -2023,7 +2089,7 @@ try {
             Igual 'adaptive' $pulir.thinking.type 'pulir hereda thinking de [general] local'
             Afirmar (-not ($pulir.PSObject.Properties.Name -contains 'fallbacks')) 'pulir hereda fallbacks=off de [general] local'
             Igual 'low' (@(Envios)[-1].cuerpo | ConvertFrom-Json).output_config.effort 'effort propio de agente'
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
 
     Prueba 'atajo: un valor desconocido o que no vale no envía, avisa nombrando la clave y deja el texto y el portapapeles' {
@@ -2038,7 +2104,7 @@ try {
                 Afirmar-SinCambios $res $que
                 Afirmar-Aviso $res "configuración: $que " $que
             }
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
 
     # transforms deja un aviso 4 s en pantalla: un disparo cuenta solo los avisos que aparecen después de su atajo.
@@ -2054,7 +2120,7 @@ try {
             Igual 0 @($res.avisos).Count "avisos de un atajo que no corre (avisos: $($res.avisos -join ' / '))"
             Igual 0 (@(Envios).Count) 'envíos'
             Afirmar-SinCambios $res 'atajo que no corre'
-        } finally { Poner-Clave $claveA; Parar $p }
+        } finally { Poner-Clave $claveA; Cerrar-Transforms $p }
     }
 
     Prueba 'atajo: al vencer timeout_s aborta, deja todo como estaba y la invocación siguiente pega' {
@@ -2068,7 +2134,7 @@ try {
             Afirmar-SinCambios $res 'plazo vencido'
             Poner-Respuesta 200 (Respuesta-Anthropic)
             Afirmar-Pegado (Disparar $p '^+!{F8}') 'RESULTADO DE PRUEBA' 'después del plazo vencido'
-        } finally { Parar $p }
+        } finally { Cerrar-Transforms $p }
     }
     Remove-Item $rutaLocal -ErrorAction SilentlyContinue
 
@@ -2100,7 +2166,7 @@ try {
                 Afirmar-SinCambios $res $caso[0]
                 Afirmar-Aviso $res $caso[2] $caso[0]
             }
-        } finally { Poner-Clave $claveA; Parar $p }
+        } finally { Poner-Clave $claveA; Cerrar-Transforms $p }
     }
 
     # En $localOpenAI, pulir (^!e) toma provider=openai de [general] y [anthro] (^+!F9) define provider=anthropic. El
@@ -2140,7 +2206,7 @@ try {
                     Afirmar (@($res.avisos | Where-Object { $_ -match 'sk-ant-' -and $_ -match 'TRANSFORMS_API_KEY' }).Count) "no apareció el aviso de clave desconocida con $($c[0]) (avisos: $($res.avisos -join ' / '))"
                 }
             }
-        } finally { Poner-Clave $claveA; Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue; Cerrar-Transforms $p }
     }
 
     # Un sk- suelto en el cuerpo de una clave aparece por azar: no es una segunda clave.
@@ -2163,7 +2229,7 @@ try {
                 $deClave = foreach ($e in $nuevos[-1].encabezados) { if ($e[0] -eq 'x-api-key' -or $e[0] -eq 'Authorization') { "$($e[0]): $($e[1])" } }
                 Igual "$($esperado[0]): $($esperado[1])" ($deClave -join ' | ') "encabezado de la clave de $($c[0])"
             }
-        } finally { Poner-Clave $claveA; Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue; Cerrar-Transforms $p }
     }
 
     # --- Instancia residente -------------------------------------------------------------------------------------
@@ -2188,11 +2254,20 @@ try {
         } finally { Parar $p; Poner-Clave $claveA }
     }
 } finally {
-    foreach ($p in $script:procesos) { try { Parar $p } catch { } }
+    $sinQuitar = New-Object Collections.Generic.List[string]
+    foreach ($p in $script:procesos) { if ($p -ne $script:guardian) { try { Parar $p } catch { } } }
+    # Con transforms ya parado, que puede escribir el portapapeles después de que terminó un conductor: el portapapeles
+    # vuelve a tener lo que tenía al empezar la corrida.
+    if ($script:guardian) {
+        try { [IO.File]::WriteAllText($senalPortapapeles, '') } catch { }
+        if (-not $script:guardian.WaitForExit(10000) -or $script:guardian.ExitCode -ne 0) {
+            Parar $script:guardian
+            $sinQuitar.Add('No se devolvió el portapapeles que había al empezar la corrida.')
+        }
+    }
     $env:TRANSFORMS_API_KEY = $envOriginal
     # Lo que el registro de la corrida nombra y ya no es lo que dice queda como está y se avisa. Si algo no se pudo
     # quitar, el registro queda para que lo quite la corrida siguiente. En los dos casos la corrida sale 1.
-    $sinQuitar = New-Object Collections.Generic.List[string]
     try {
         $fin = Limpiar-Registro $script:registro
         foreach ($r in $fin.Dejado) { $sinQuitar.Add("No se quitó $($r.TrimEnd('.')).") }
