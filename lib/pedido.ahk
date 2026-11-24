@@ -10,13 +10,16 @@ class Transporte {
     static Crear() => ComObject("WinHttp.WinHttpRequest.5.1")
 }
 
-; Devuelve {url, encabezados, cuerpo, proveedor} del pedido que corresponde a cfg; encabezados es una lista de pares
-; [nombre, valor] y proveedor es la clase de proveedores.ahk que lo armó. Es el armado del atajo (Pedir) y de
-; tests\pedido-sin-red.ahk. Lanza un Error, sin armar nada, si la configuración tiene un valor que el pedido no admite.
+; Devuelve {url, encabezados, cuerpo, proveedor, timeoutMs} del pedido que corresponde a cfg; encabezados es una lista
+; de pares [nombre, valor], proveedor es la clase de proveedores.ahk que lo armó y timeoutMs es timeout_s en
+; milisegundos. Es el armado del atajo (Pedir) y de tests\pedido-sin-red.ahk. Lanza un Error, sin armar nada, si a la
+; configuración le falta una clave obligatoria o tiene un valor que el pedido no admite.
 ArmarPedido(cfg, clave, texto) {
     proveedor := ProveedorConfigurado(cfg)
     pedido := proveedor.Pedido(cfg, clave, texto)
     pedido.proveedor := proveedor
+    ; WinHttp toma los plazos como un entero de 32 bits en milisegundos y lee 0 como sin límite.
+    pedido.timeoutMs := EnteroPositivo(cfg, "timeout_s", 2147483) * 1000
     return pedido
 }
 
@@ -25,16 +28,21 @@ Pedir(cfg, clave, texto) {
     global Http
     pedido := ArmarPedido(cfg, clave, texto)
     proveedor := pedido.proveedor
-    timeoutMs := Integer(cfg["timeout_s"]) * 1000
+    timeoutMs := pedido.timeoutMs
 
     ; Inmediatamente antes de enviar: la clave tiene que ser del proveedor configurado, para que una edición a mano de
     ; provider no la mande al servidor de otro.
     deClave := ProveedorDeClave(clave)
     if !IsObject(deClave)
         throw Error("La clave de TRANSFORMS_API_KEY no tiene la forma de una de Anthropic (sk-ant-) ni de una de OpenAI (sk-), o el valor tiene más que una clave; no se envió nada.")
-    if deClave != proveedor
+    if deClave != proveedor {
+        ; La guía de transforms solo escribe [general]: no corrige un provider propio del transform.
+        if cfg.Has("propias") && cfg["propias"].Has("provider")
+            throw Error("La clave de TRANSFORMS_API_KEY es de " deClave.Nombre " y la sección [" cfg["transform"] "] dice provider="
+                cfg["provider"] " (" proveedor.Nombre "); no se envió nada. Corregí provider en esa sección de config.local.ini o config.ini.")
         throw Error("La clave de TRANSFORMS_API_KEY es de " deClave.Nombre " y la configuración dice provider=" cfg["provider"]
             " (" proveedor.Nombre "); no se envió nada. Volvé a correr la guía de transforms con la clave del proveedor que querés usar.")
+    }
 
     ; El pedido es asíncrono para que Esc pueda cortarlo.
     try {
@@ -103,10 +111,30 @@ ValorDe(cfg, clave, admitidos := "") {
     return valor
 }
 
+; Devuelve el valor de una clave obligatoria que no puede quedar vacía.
+NoVacio(cfg, clave) {
+    valor := ValorDe(cfg, clave)
+    if valor = ""
+        throw ValorInvalido(clave, valor, "un valor no vacío")
+    return valor
+}
+
+; Devuelve como número el valor de una clave obligatoria que tiene que ser un entero entre 1 y maximo.
+EnteroPositivo(cfg, clave, maximo := 2147483647) {
+    valor := ValorDe(cfg, clave)
+    if !RegExMatch(valor, "^[0-9]{1,10}\z") || Integer(valor) < 1 || Integer(valor) > maximo
+        throw ValorInvalido(clave, valor, "un número entero entre 1 y " maximo)
+    return Integer(valor)
+}
+
+; admitidos es la lista o el Map de los valores admitidos, o un texto que los describe.
 ValorInvalido(clave, valor, admitidos) {
     lista := ""
-    for a, b in admitidos
-        lista .= (A_Index = 1 ? "" : ", ") (admitidos is Map ? a : b)
+    if IsObject(admitidos) {
+        for a, b in admitidos
+            lista .= (A_Index = 1 ? "" : ", ") (admitidos is Map ? a : b)
+    } else
+        lista := admitidos
     return Error("Valor no válido en la configuración: " clave "=" valor " (se admite " lista "); no se envió nada.")
 }
 

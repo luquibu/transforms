@@ -10,11 +10,19 @@ entrada sin red con una instancia de transforms.ahk corriendo.
 
 Requisitos: AutoHotkey v2 instalado; la sesión de escritorio de la cuenta, porque las pruebas del atajo crean una
 ventana, le dan el foco, usan el portapapeles y mandan teclas; ninguna instancia de transforms corriendo; ningún
-config.local.ini en este checkout (las pruebas escriben uno y lo borran); el commit 11646f1 en la historia de git.
+config.local.ini propio en este checkout (las pruebas escriben uno y lo borran); TRANSFORMS_API_KEY sin guardar en
+HKCU\Environment; el commit 11646f1 en la historia de git. Corre una sola corrida a la vez en la sesión.
 
 Las claves son centinelas que se generan en cada corrida y nunca se imprimen ni se guardan en archivos: se comparan por
-SHA256. Las pruebas escriben un centinela en TRANSFORMS_API_KEY de HKCU\Environment y al terminar, también si una
-falla, dejan ese valor como estaba (o lo borran si no existía). Mientras corren no hay que usar el teclado ni el mouse.
+SHA256. Las pruebas escriben centinelas en TRANSFORMS_API_KEY de HKCU\Environment y nunca reemplazan ni borran un
+valor que no tenga la forma de sus centinelas: si al empezar la variable existe con otro valor, no corren. Mientras
+corren no hay que usar el teclado ni el mouse.
+
+Todo lo que una corrida deja fuera de su carpeta temporal lleva una marca: los centinelas, por su forma; el
+config.local.ini, por su primera línea; tests\salidas, que se mueve a tests\salidas.guardadas-por-pruebas mientras
+corren, por un archivo dentro de la carpeta de prueba que la reemplaza; los procesos de AutoHotkey que quedan
+residentes, por un argumento. Si una corrida se corta (por ejemplo, al cerrar la consola), la siguiente quita al empezar
+lo que quedó, repone tests\salidas y lo dice.
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\correr-pruebas.ps1
@@ -89,11 +97,23 @@ function Sin-Claves($objeto, [string[]]$quitar) {
     $copia
 }
 
+# --- Marcas de lo que escribe una corrida ------------------------------------------------------------------------
+
+# Forma de los valores de TRANSFORMS_API_KEY que escriben las pruebas: uno o más centinelas de Nuevo-Centinela, pegados
+# o separados por espacios y saltos de línea.
+$formaCentinelas = '^(?:(?:sk-ant-agm-sentinel-|sk-agm-sentinel-|agm-sentinel-clave-)[0-9a-f]{32}\s*)+\z'
+function Es-Centinela([string]$valor) { $valor -cmatch $formaCentinelas }
+
+$marcaLocal = '; config.local.ini de tests\correr-pruebas.ps1: se borra al terminar la corrida o al empezar la siguiente.'
+$marcaSalidas = '.creada-por-correr-pruebas'
+$marcaProceso = 'transforms-correr-pruebas'
+
 # --- TRANSFORMS_API_KEY en el registro ---------------------------------------------------------------------------
 # Se escribe con la API del registro y no con SetEnvironmentVariable, que avisa a Explorer: los programas que se abran
-# mientras corren las pruebas no heredan el centinela.
+# mientras corren las pruebas no heredan el centinela. $subclaveEntorno solo cambia en la prueba de estas funciones.
 
-function Abrir-Entorno([bool]$escribir) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $escribir) }
+$script:subclaveEntorno = 'Environment'
+function Abrir-Entorno([bool]$escribir) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:subclaveEntorno, $escribir) }
 
 function Leer-EstadoClave() {
     $k = Abrir-Entorno $false
@@ -104,17 +124,70 @@ function Leer-EstadoClave() {
     } finally { $k.Close() }
 }
 
-function Poner-Clave([string]$valor) {
-    $k = Abrir-Entorno $true
-    try { $k.SetValue('TRANSFORMS_API_KEY', $valor, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
-}
+$noReemplaza = 'TRANSFORMS_API_KEY existe en HKCU\Environment con un valor que no es un centinela de estas pruebas, que no reemplazan ni borran un valor que no escribieron.'
 
-function Reponer-Clave($estado) {
+# Escribe un centinela; lanza sin escribir si la variable tiene un valor que no es de las pruebas.
+function Poner-Clave([string]$valor) {
+    Afirmar (Es-Centinela $valor) 'Poner-Clave recibió un valor que no es un centinela.'
     $k = Abrir-Entorno $true
     try {
-        if ($estado.Existe) { $k.SetValue('TRANSFORMS_API_KEY', $estado.Valor, $estado.Tipo) }
-        else { $k.DeleteValue('TRANSFORMS_API_KEY', $false) }
+        if ($k.GetValueNames() -contains 'TRANSFORMS_API_KEY' -and -not (Es-Centinela ([string]$k.GetValue('TRANSFORMS_API_KEY', $null, 'DoNotExpandEnvironmentNames')))) { throw $noReemplaza }
+        $k.SetValue('TRANSFORMS_API_KEY', $valor, [Microsoft.Win32.RegistryValueKind]::String)
     } finally { $k.Close() }
+}
+
+# Borra el centinela de TRANSFORMS_API_KEY, si hay uno, y devuelve qué quitó. Lanza sin tocar nada si la variable tiene
+# un valor que no es de las pruebas.
+function Quitar-Clave() {
+    $estado = Leer-EstadoClave
+    if (-not $estado.Existe) { return }
+    if (-not (Es-Centinela ([string]$estado.Valor))) { throw $noReemplaza }
+    $k = Abrir-Entorno $true
+    try { $k.DeleteValue('TRANSFORMS_API_KEY', $false) } finally { $k.Close() }
+    'el centinela de TRANSFORMS_API_KEY en HKCU\Environment'
+}
+
+# --- Restos de una corrida -----------------------------------------------------------------------------------------
+# Cada función quita lo que lleva la marca de una corrida y devuelve qué quitó; ante algo sin la marca lanza sin tocarlo.
+# Se usan al empezar, para lo que dejó una corrida cortada, y al terminar.
+
+function Quitar-Local([string]$ruta) {
+    if (-not (Test-Path -LiteralPath $ruta)) { return }
+    if ((Get-Content -LiteralPath $ruta -TotalCount 1 -Encoding UTF8) -cne $marcaLocal) {
+        throw "Este checkout tiene un config.local.ini que no escribieron las pruebas, que escriben uno propio. Movelo antes de correrlas: $ruta"
+    }
+    Remove-Item -LiteralPath $ruta
+    "el config.local.ini de prueba ($ruta)"
+}
+
+# Deja en $salidas lo que había antes de la corrida: borra la carpeta de prueba (la que tiene la marca) y devuelve a su
+# lugar la carpeta movida a $guardadas.
+function Reponer-Salidas([string]$salidas, [string]$guardadas) {
+    $dePrueba = Test-Path -LiteralPath (Join-Path $salidas $marcaSalidas)
+    $hay = Test-Path -LiteralPath $salidas
+    if (Test-Path -LiteralPath $guardadas) {
+        if ($hay -and -not $dePrueba) { throw "Están $salidas y $guardadas, que una corrida de las pruebas movió, y la primera no la crearon las pruebas. Revisalas y dejá una sola como $salidas." }
+        if ($dePrueba) { Remove-Item -LiteralPath $salidas -Recurse -Force }
+        Move-Item -LiteralPath $guardadas $salidas
+        "$salidas, repuesta desde $guardadas"
+    } elseif ($dePrueba) {
+        Remove-Item -LiteralPath $salidas -Recurse -Force
+        "la carpeta de prueba $salidas"
+    }
+}
+
+function Parar-ProcesosDeCorrida() {
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marcaProceso) })) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        "el proceso de AutoHotkey $($p.ProcessId)"
+    }
+}
+
+function Quitar-Temporales() {
+    foreach ($d in @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'transforms-pruebas-*')) {
+        Remove-Item -LiteralPath $d.FullName -Recurse -Force
+        "la carpeta temporal $($d.FullName)"
+    }
 }
 
 # --- AutoHotkey ----------------------------------------------------------------------------------------------------
@@ -198,7 +271,7 @@ function Nueva-Raiz([string]$local, [switch]$ConBom, [string]$configIni) {
 }
 
 function Escribir-LocalDelCheckout([string]$contenido) {
-    [IO.File]::WriteAllText($rutaLocal, $contenido, (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($rutaLocal, "$marcaLocal`r`n$contenido", (New-Object Text.UTF8Encoding $false))
 }
 
 # --- Atajo -----------------------------------------------------------------------------------------------------
@@ -207,7 +280,8 @@ function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
     Remove-Item (Join-Path $prueba 'listo') -ErrorAction SilentlyContinue
     $e = @{ TRANSFORMS_PRUEBA_DIR = $prueba }
     if ($entorno) { foreach ($n in $entorno.Keys) { $e[$n] = $entorno[$n] } }
-    $p = [Diagnostics.Process]::Start((Info-Proceso @($script) $e $false))
+    # $marcaProceso no lo usa el script: marca el proceso para que una corrida siguiente lo encuentre si esta se corta.
+    $p = [Diagnostics.Process]::Start((Info-Proceso @($script, $marcaProceso) $e $false))
     $script:procesos.Add($p)
     $limite = (Get-Date).AddSeconds(15)
     while (-not (Test-Path (Join-Path $prueba 'listo'))) {
@@ -278,6 +352,11 @@ function Afirmar-SinCambios($res, [string]$que) {
     Igual $control $res.portapapeles "$que, portapapeles"
 }
 
+# El texto intacto solo no prueba que el atajo corrió: tiene que haber aparecido el aviso, que contiene $parte.
+function Afirmar-Aviso($res, [string]$parte, [string]$que) {
+    Afirmar (@($res.avisos | Where-Object { $_.Contains($parte) }).Count) "no apareció el aviso con '$parte' ($que; avisos: $($res.avisos -join ' / '))"
+}
+
 function Afirmar-Pegado($res, [string]$esperado, [string]$que) {
     Igual $esperado $res.textoFinal "$que, texto de la ventana"
     Igual $control $res.portapapeles "$que, portapapeles restaurado"
@@ -317,24 +396,108 @@ function Respuesta-Anthropic([string]$texto = 'RESULTADO DE PRUEBA', [string]$st
 
 $ahk = Buscar-AutoHotkey
 $rutaLocal = Join-Path $raiz 'config.local.ini'
-if (Test-Path $rutaLocal) { throw "Este checkout tiene config.local.ini; las pruebas escriben uno propio. Movelo antes de correrlas: $rutaLocal" }
+$salidas = Join-Path $PSScriptRoot 'salidas'
+$salidasGuardadas = Join-Path $PSScriptRoot 'salidas.guardadas-por-pruebas'
+
+# Una corrida a la vez: la limpieza de abajo quitaría lo que está usando otra. Si la consola de una corrida se cerró, el
+# mutex queda abandonado y se toma igual.
+$mutex = New-Object Threading.Mutex($false, 'Local\transforms-correr-pruebas')
+try { $tengoMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $tengoMutex = $true }
+if (-not $tengoMutex) { throw 'Hay otra corrida de tests\correr-pruebas.ps1 en curso en esta sesión; esperá a que termine.' }
+
+# Antes de tocar nada: lo que no es de las pruebas no se toca y la corrida no empieza.
+$estadoInicial = Leer-EstadoClave
+if ($estadoInicial.Existe -and -not (Es-Centinela ([string]$estadoInicial.Valor))) {
+    $mutex.ReleaseMutex()
+    throw "$noReemplaza Para correrlas, guardá ese valor en otro lado, borrá la variable y volvé a guardarlo al terminar."
+}
+if ((Test-Path $rutaLocal) -and (Get-Content -LiteralPath $rutaLocal -TotalCount 1 -Encoding UTF8) -cne $marcaLocal) {
+    $mutex.ReleaseMutex()
+    throw "Este checkout tiene config.local.ini; las pruebas escriben uno propio. Movelo antes de correrlas: $rutaLocal"
+}
+
+# Lo que dejó una corrida cortada.
+try {
+    $restos = @(Parar-ProcesosDeCorrida) + @(Quitar-Clave) + @(Quitar-Local $rutaLocal) + @(Reponer-Salidas $salidas $salidasGuardadas) + @(Quitar-Temporales)
+} catch { $mutex.ReleaseMutex(); throw }
+$restos = @($restos | Where-Object { $_ })
+if ($restos.Count) {
+    Write-Host 'Una corrida anterior se cortó; se quitó lo que dejó:'
+    foreach ($r in $restos) { Write-Host "  - $r" }
+}
+
 $otras = @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -match 'transforms\.ahk|envoltorio\.ahk' })
-if ($otras.Count) { throw "Hay una instancia de transforms corriendo (PID $($otras.ProcessId -join ', ')); cerrala antes de correr las pruebas." }
+if ($otras.Count) { $mutex.ReleaseMutex(); throw "Hay una instancia de transforms corriendo (PID $($otras.ProcessId -join ', ')); cerrala antes de correr las pruebas." }
 
 $script:procesos = New-Object System.Collections.Generic.List[object]
 $temporal = Join-Path ([IO.Path]::GetTempPath()) ('transforms-pruebas-' + (Aleatorio))
 $prueba = Join-Path $temporal 'atajo'
 New-Item -ItemType Directory $prueba -Force | Out-Null
-$estadoClave = Leer-EstadoClave
-$salidas = Join-Path $PSScriptRoot 'salidas'
-$salidasGuardadas = Join-Path $temporal 'salidas'
 $envOriginal = $env:TRANSFORMS_API_KEY
-$creoLocal = $false
 
 try {
-    if (Test-Path $salidas) { Move-Item $salidas $salidasGuardadas }
+    # tests\salidas se reemplaza por una carpeta marcada: probar.ps1 escribe ahí durante las pruebas.
+    if (Test-Path $salidas) { Move-Item -LiteralPath $salidas $salidasGuardadas }
+    New-Item -ItemType Directory $salidas | Out-Null
+    New-Item -ItemType File (Join-Path $salidas $marcaSalidas) | Out-Null
     $claveA = Nuevo-Centinela 'anthropic'
     Poner-Clave $claveA
+
+    # --- La corrida ----------------------------------------------------------------------------------------------
+
+    # Las funciones del registro trabajan sobre una subclave propia en lugar de Environment, y las de archivos sobre
+    # rutas temporales: la prueba no toca TRANSFORMS_API_KEY ni el checkout. El valor ajeno no tiene forma de clave.
+    Prueba 'corrida: no reemplaza un valor que no escribió y quita lo marcado que dejó una corrida cortada' {
+        $sub = 'Software\transforms-correr-pruebas'
+        [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub).Close()
+        $script:subclaveEntorno = $sub
+        try {
+            $k = Abrir-Entorno $true
+            try { $k.SetValue('TRANSFORMS_API_KEY', 'valor-ajeno-' + (Aleatorio), [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
+            $ajeno = (Leer-EstadoClave).Valor
+            foreach ($paso in @(@('Poner-Clave', { Poner-Clave (Nuevo-Centinela 'anthropic') }), @('Quitar-Clave', { Quitar-Clave }))) {
+                $fallo = $null
+                try { & $paso[1] | Out-Null } catch { $fallo = $_.Exception.Message }
+                Afirmar ($fallo -and $fallo.Contains('no es un centinela')) "$($paso[0]) no se negó ante un valor ajeno: $fallo"
+                Igual $ajeno (Leer-EstadoClave).Valor "valor ajeno después de $($paso[0])"
+            }
+            foreach ($resto in "$claveA$claveA", "$claveA`n", (Nuevo-Centinela 'desconocida')) {
+                $k = Abrir-Entorno $true
+                try { $k.SetValue('TRANSFORMS_API_KEY', $resto, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
+                Afirmar (Quitar-Clave) 'Quitar-Clave no dijo qué quitó'
+                Afirmar (-not (Leer-EstadoClave).Existe) 'Quitar-Clave no borró el centinela'
+            }
+        } finally {
+            $script:subclaveEntorno = 'Environment'
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($sub, $false)
+        }
+
+        $dir = Join-Path $temporal ('restos-' + (Aleatorio))
+        New-Item -ItemType Directory $dir | Out-Null
+        $local = Join-Path $dir 'config.local.ini'
+        [IO.File]::WriteAllText($local, "[general]`r`nmodel=propio`r`n", (New-Object Text.UTF8Encoding $false))
+        $fallo = $null
+        try { Quitar-Local $local | Out-Null } catch { $fallo = $_.Exception.Message }
+        Afirmar ($fallo -and (Test-Path $local)) 'Quitar-Local borró un config.local.ini sin la marca'
+        [IO.File]::WriteAllText($local, "$marcaLocal`r`n[general]`r`nmodel=de-prueba`r`n", (New-Object Text.UTF8Encoding $false))
+        Afirmar (Quitar-Local $local) 'Quitar-Local no dijo qué quitó'
+        Afirmar (-not (Test-Path $local)) 'Quitar-Local no borró el config.local.ini marcado'
+
+        $sal = Join-Path $dir 'salidas'
+        $guardadas = Join-Path $dir 'salidas.guardadas-por-pruebas'
+        New-Item -ItemType Directory (Join-Path $guardadas 'pulir-espanol') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $guardadas 'pulir-espanol\propia.txt'), 'salida propia')
+        New-Item -ItemType Directory $sal | Out-Null
+        [IO.File]::WriteAllText((Join-Path $sal 'nueva.txt'), 'escrita después del corte')
+        $fallo = $null
+        try { Reponer-Salidas $sal $guardadas | Out-Null } catch { $fallo = $_.Exception.Message }
+        Afirmar ($fallo -and (Test-Path (Join-Path $sal 'nueva.txt')) -and (Test-Path $guardadas)) 'Reponer-Salidas tocó una carpeta sin la marca'
+        Remove-Item (Join-Path $sal 'nueva.txt')
+        New-Item -ItemType File (Join-Path $sal $marcaSalidas) | Out-Null
+        Afirmar (Reponer-Salidas $sal $guardadas) 'Reponer-Salidas no dijo qué repuso'
+        Igual 'salida propia' ([IO.File]::ReadAllText((Join-Path $sal 'pulir-espanol\propia.txt'))) 'salida repuesta'
+        Afirmar (-not (Test-Path $guardadas) -and -not (Test-Path (Join-Path $sal $marcaSalidas))) 'quedó la carpeta movida o la marca'
+    }
 
     # --- Entrada sin red ---------------------------------------------------------------------------------------
 
@@ -370,6 +533,32 @@ try {
             Igual 3 $p.Codigo "código con $k=raro"
             Igual '' $p.Salida "salida con $k=raro"
             Afirmar ($p.Errores -match [regex]::Escape("$k=raro")) "el mensaje no nombra $k=raro: $($p.Errores)"
+        }
+    }
+
+    # config.ini del checkout sin la línea de una clave de [general].
+    function Config-Sin([string]$clave) {
+        ((Get-Content (Join-Path $raiz 'config.ini') -Encoding UTF8) | Where-Object { $_ -notmatch "^$clave=" }) -join "`r`n"
+    }
+
+    Prueba 'sin red: un model, effort, max_tokens o timeout_s que falta o no vale no produce pedido y nombra la clave' {
+        $invalidos = @(@('anthropic', 'timeout_s', '0'), @('anthropic', 'timeout_s', '-5'), @('anthropic', 'timeout_s', 'abc'), @('anthropic', 'timeout_s', '1.5'),
+            @('anthropic', 'timeout_s', '2147484'), @('anthropic', 'max_tokens', '0'), @('anthropic', 'max_tokens', '-1'), @('anthropic', 'max_tokens', 'mil'),
+            @('anthropic', 'model', ''), @('openai', 'max_tokens', '0'), @('openai', 'timeout_s', '0'), @('openai', 'effort', ''))
+        foreach ($c in $invalidos) {
+            $que = "$($c[1])=$($c[2]) con provider=$($c[0])"
+            $p = Pedido-SinRed 'pulir' 'Texto de prueba.' (Nueva-Raiz "[general]`r`nprovider=$($c[0])`r`n$($c[1])=$($c[2])`r`n")
+            Igual 3 $p.Codigo "código con $que"
+            Igual '' $p.Salida "salida con $que"
+            Afirmar ($p.Errores -match "Valor no válido en la configuración: $([regex]::Escape("$($c[1])=$($c[2])")) ") "el mensaje no nombra $($c[1])=$($c[2]): $($p.Errores)"
+        }
+        foreach ($k in 'model', 'effort', 'max_tokens', 'timeout_s') {
+            foreach ($proveedor in 'anthropic', 'openai') {
+                $p = Pedido-SinRed 'pulir' 'Texto de prueba.' (Nueva-Raiz "[general]`r`nprovider=$proveedor`r`n" -configIni (Config-Sin $k))
+                Igual 3 $p.Codigo "código sin $k con provider=$proveedor"
+                Igual '' $p.Salida "salida sin $k con provider=$proveedor"
+                Afirmar ($p.Errores -match "Falta $k en la configuración") "el mensaje no nombra $k que falta: $($p.Errores)"
+            }
         }
     }
 
@@ -450,6 +639,7 @@ try {
     # --- Respuestas ----------------------------------------------------------------------------------------------
 
     $cfgAnthropic = @{ provider = 'anthropic'; model = 'modelo-prueba'; effort = 'medium'; thinking = 'adaptive'; fallbacks = 'default'; max_tokens = '8000'; timeout_s = '60' }
+    $cfgOpenAI = @{ provider = 'openai'; model = 'gpt-prueba'; effort = 'low'; thinking = 'auto'; fallbacks = 'off'; max_tokens = '8000'; timeout_s = '60' }
     function Correr-Respuestas($casos) {
         $rutaCasos = Join-Path $temporal 'respuestas.json'
         $rutaResultado = Join-Path $temporal 'respuestas-resultado.json'
@@ -472,19 +662,60 @@ try {
                 @{ type = 'thinking'; thinking = 'pienso'; signature = 'x' }, @{ type = 'text'; text = 'Hola' }, @{ type = 'text'; text = ' mundo' }) } },
             @{ nombre = 'max_tokens'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'max_tokens'; content = @(@{ type = 'text'; text = 'cortado' }) } },
             @{ nombre = 'refusal'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'refusal'; content = @(@{ type = 'text'; text = 'no' }) } },
-            @{ nombre = 'vacía'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'solo pienso'; signature = 'x' }) } }
+            @{ nombre = 'vacía'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'solo pienso'; signature = 'x' }) } },
+            @{ nombre = 'contexto'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'model_context_window_exceeded'; content = @(@{ type = 'text'; text = 'cortado por el contexto' }) } }
         )
         $r = Correr-Respuestas $casos
         Igual 'Hola mundo' $r['texto'].texto 'texto con bloques de razonamiento y de texto'
-        foreach ($n in 'max_tokens', 'refusal', 'vacía') {
+        foreach ($n in 'max_tokens', 'refusal', 'vacía', 'contexto') {
             Afirmar ($null -eq $r[$n].texto) "la respuesta $n produjo texto para pegar"
             Afirmar ($r[$n].error) "la respuesta $n no dio un motivo"
         }
         Afirmar ($r['max_tokens'].error -match 'max_tokens') "motivo de max_tokens: $($r['max_tokens'].error)"
         Afirmar ($r['refusal'].error -match 'refusal') "motivo de refusal: $($r['refusal'].error)"
+        Afirmar ($r['contexto'].error -match 'model_context_window_exceeded') "motivo de model_context_window_exceeded: $($r['contexto'].error)"
     }
 
-    $cfgOpenAI = @{ provider = 'openai'; model = 'gpt-prueba'; effort = 'low'; thinking = 'auto'; fallbacks = 'off'; max_tokens = '8000'; timeout_s = '60' }
+    Prueba 'respuestas: un content o un output que no es una lista y un bloque text sin texto dejan la respuesta mal formada' {
+        $casos = @(
+            @{ nombre = 'OpenAI content string'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(@{ type = 'message'; role = 'assistant'; content = 'Hola' }) } },
+            @{ nombre = 'OpenAI content null'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(@{ type = 'message'; role = 'assistant'; content = $null }) } },
+            @{ nombre = 'OpenAI output string'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = 'Hola' } },
+            @{ nombre = 'Anthropic content string'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = 'Hola' } },
+            @{ nombre = 'Anthropic text sin texto'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = @(@{ type = 'text' }) } }
+        )
+        $r = Correr-Respuestas $casos
+        foreach ($n in $r.Keys) {
+            Afirmar ($null -eq $r[$n].texto) "la respuesta '$n' produjo texto para pegar"
+            $proveedor = ($n -split ' ')[0]
+            Afirmar ($r[$n].error -like "La respuesta de $proveedor llegó mal formada (*); el texto quedó como estaba.") "aviso de '$n': $($r[$n].error)"
+        }
+    }
+
+    # El aviso es un tooltip: del mensaje del proveedor entra la primera línea, cortada.
+    Prueba 'respuestas: el mensaje del proveedor entra en el aviso con su primera línea y cortado' {
+        $largo = 'Mensaje largo ' + ('x' * 500)
+        $multi = "Primera línea del error.`nSegunda línea con detalles.`nTercera."
+        $casos = @(
+            @{ nombre = 'Anthropic 400 varias líneas'; cfg = $cfgAnthropic; estado = 400; cuerpo = @{ type = 'error'; error = @{ type = 'invalid_request_error'; message = $multi } } },
+            @{ nombre = 'Anthropic 400 largo'; cfg = $cfgAnthropic; estado = 400; cuerpo = @{ type = 'error'; error = @{ type = 'invalid_request_error'; message = $largo } } },
+            @{ nombre = 'OpenAI 400 varias líneas'; cfg = $cfgOpenAI; estado = 400; cuerpo = @{ error = @{ type = 'invalid_request_error'; message = $multi } } },
+            @{ nombre = 'OpenAI 400 largo'; cfg = $cfgOpenAI; estado = 400; cuerpo = @{ error = @{ type = 'invalid_request_error'; message = $largo } } },
+            @{ nombre = 'OpenAI failed varias líneas'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'failed'; error = @{ code = 'server_error'; message = $multi }; output = @() } }
+        )
+        $r = Correr-Respuestas $casos
+        foreach ($n in $r.Keys) {
+            $aviso = $r[$n].error
+            Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar"
+            Afirmar ($aviso -and -not $aviso.Contains("`n")) "el aviso de $n tiene más de una línea: $aviso"
+            if ($n -like '*largo') {
+                Afirmar ($aviso.Contains('Mensaje largo xxx') -and $aviso.Contains('…') -and $aviso.Length -le 220) "el aviso de $n no está cortado ($($aviso.Length) caracteres)"
+            } else {
+                Afirmar ($aviso.Contains('Primera línea del error.') -and -not $aviso.Contains('Segunda')) "el aviso de $n no es la primera línea: $aviso"
+            }
+        }
+    }
+
     function Mensaje([string[]]$textos, [string]$fase) {
         $m = @{ type = 'message'; role = 'assistant'; content = @($textos | ForEach-Object { @{ type = 'output_text'; text = $_ } }) }
         if ($fase) { $m.phase = $fase }
@@ -641,7 +872,7 @@ try {
         try {
             foreach ($thinking in 'auto', 'adaptive', 'between_tools', 'disabled') {
                 foreach ($fallbacks in 'default', 'off') {
-                    Escribir-LocalDelCheckout "[general]`r`nthinking=$thinking`r`nfallbacks=$fallbacks`r`n"; $script:creoLocal = $true
+                    Escribir-LocalDelCheckout "[general]`r`nthinking=$thinking`r`nfallbacks=$fallbacks`r`n"
                     $capturasDePrueba.Clear()
                     & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
                     Igual 1 $capturasDePrueba.Count "envíos con thinking=$thinking fallbacks=$fallbacks"
@@ -658,7 +889,7 @@ try {
         try {
             foreach ($local in "[General]`r`nmodel=modelo-seccion`r`n", "[general]`r`nModel=modelo-clave`r`n") {
                 $que = ($local -split "`r`n")[0..1] -join ' '
-                Escribir-LocalDelCheckout $local; $script:creoLocal = $true
+                Escribir-LocalDelCheckout $local
                 $capturasDePrueba.Clear()
                 & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
                 Igual 1 $capturasDePrueba.Count "envíos con $que"
@@ -686,7 +917,7 @@ try {
     $claveO = Nuevo-Centinela 'openai'
     Prueba 'probar.ps1: con provider=openai arma el pedido de la entrada sin red' {
         try {
-            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"; $script:creoLocal = $true
+            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"
             Poner-Clave $claveO
             $capturasDePrueba.Clear()
             & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
@@ -701,20 +932,23 @@ try {
         $casos = @(
             @{ Que = 'fase desconocida y final'; Esperado = 'Texto final'
                 Json = '{"status":"completed","output":[{"type":"message","phase":"otra_fase","content":[{"type":"output_text","text":"Borrador. "}]},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Texto final"}]}],' + $uso + '}' },
-            @{ Que = 'parte sin texto'; Esperado = ''
-                Json = '{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"parcial"},{"type":"output_text"}]}],' + $uso + '}' }
+            @{ Que = 'parte sin texto'; Esperado = ''; Stop = 'output_text sin texto'
+                Json = '{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"parcial"},{"type":"output_text"}]}],' + $uso + '}' },
+            @{ Que = 'content string'; Esperado = ''; Stop = 'content que no es una lista'
+                Json = '{"status":"completed","output":[{"type":"message","content":"Hola"}],' + $uso + '}' }
         )
         $salida = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.txt'
         try {
-            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"; $script:creoLocal = $true
+            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"
             Poner-Clave $claveO
             foreach ($c in $casos) {
                 $respuestaDePrueba.Json = $c.Json
                 $capturasDePrueba.Clear()
                 Remove-Item $salida -ErrorAction SilentlyContinue
-                & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+                $tabla = & $probar -Solo pulir-espanol -Casos $casosCorto | Out-String
                 Igual 1 $capturasDePrueba.Count "envíos con $($c.Que)"
                 Igual $c.Esperado ([IO.File]::ReadAllText($salida)) "salida guardada con $($c.Que)"
+                if ($c.Stop) { Afirmar ($tabla.Contains($c.Stop)) "la tabla no dice '$($c.Stop)' con $($c.Que): $tabla" }
             }
         } finally { $respuestaDePrueba.Json = $null; Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
@@ -728,11 +962,13 @@ try {
             @{ Que = 'clave de OpenAI con provider=anthropic'; Provider = 'anthropic'; Registro = $claveO; Archivo = 'sk-' },
             @{ Que = 'clave de forma desconocida'; Provider = 'anthropic'; Registro = (Nuevo-Centinela 'desconocida'); Archivo = 'sin-forma-de-clave' },
             @{ Que = 'clave de Anthropic, un espacio y una de OpenAI'; Provider = 'anthropic'; Registro = "$claveA $claveO"; Archivo = 'sk-ant-x sk-x' },
-            @{ Que = 'clave de OpenAI, un salto de línea y una de Anthropic'; Provider = 'openai'; Registro = "$claveO`n$claveA"; Archivo = "sk-x`nsk-ant-x" }
+            @{ Que = 'clave de OpenAI, un salto de línea y una de Anthropic'; Provider = 'openai'; Registro = "$claveO`n$claveA"; Archivo = "sk-x`nsk-ant-x" },
+            @{ Que = 'clave de Anthropic seguida sin separación de una de OpenAI'; Provider = 'anthropic'; Registro = "$claveA$claveO"; Archivo = 'sk-ant-xsk-x' },
+            @{ Que = 'clave de OpenAI seguida sin separación de una de Anthropic'; Provider = 'openai'; Registro = "$claveO$claveA"; Archivo = 'sk-xsk-ant-x' }
         )
         try {
             foreach ($c in $casosGuarda) {
-                Escribir-LocalDelCheckout "[general]`r`nprovider=$($c.Provider)`r`nmodel=modelo-prueba`r`n"; $script:creoLocal = $true
+                Escribir-LocalDelCheckout "[general]`r`nprovider=$($c.Provider)`r`nmodel=modelo-prueba`r`n"
                 Poner-Clave $c.Registro
                 $capturasDePrueba.Clear()
                 $fallo = $null
@@ -747,6 +983,35 @@ try {
                 if ($c.Provider -eq 'openai') { Afirmar ($fallo -match 'Anthropic' -and $fallo -match 'OpenAI') "el motivo no nombra a los dos proveedores: $fallo" }
             }
         } finally { Poner-Clave $claveA; Remove-Item $rutaLocal, $archivo -ErrorAction SilentlyContinue }
+    }
+
+    # Lo que falta solo se puede probar sin la clave en config.ini: probar.ps1 corre copiado en una carpeta con la forma
+    # de un checkout, con un config.ini sin esa clave.
+    Prueba 'probar.ps1: un model, max_tokens o timeout_s que falta o no vale no envía nada y nombra la clave' {
+        $casosValor = @(@{ Que = 'timeout_s=0'; Local = "[general]`r`ntimeout_s=0`r`n" }, @{ Que = 'timeout_s=-5'; Local = "[general]`r`ntimeout_s=-5`r`n" },
+            @{ Que = 'max_tokens=0'; Local = "[general]`r`nmax_tokens=0`r`n" }, @{ Que = 'max_tokens=mil'; Local = "[general]`r`nmax_tokens=mil`r`n" },
+            @{ Que = 'max_tokens=0'; Local = "[general]`r`nprovider=openai`r`nmax_tokens=0`r`n"; Clave = $claveO })
+        try {
+            foreach ($c in $casosValor) {
+                Escribir-LocalDelCheckout $c.Local
+                Poner-Clave $(if ($c.Clave) { $c.Clave } else { $claveA })
+                $capturasDePrueba.Clear()
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                Igual 0 $capturasDePrueba.Count "envíos con $($c.Que)"
+                Afirmar ($fallo -and $fallo.Contains("Valor no válido en la configuración: $($c.Que) ")) "el motivo no nombra $($c.Que): $fallo"
+            }
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+        foreach ($k in 'model', 'max_tokens', 'timeout_s') {
+            $dir = Nueva-Raiz '' -configIni (Config-Sin $k)
+            New-Item -ItemType Directory (Join-Path $dir 'tests') | Out-Null
+            Copy-Item $probar (Join-Path $dir 'tests\probar.ps1')
+            $capturasDePrueba.Clear()
+            $fallo = $null
+            try { & (Join-Path $dir 'tests\probar.ps1') -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+            Igual 0 $capturasDePrueba.Count "envíos sin $k"
+            Afirmar ($fallo -and $fallo.Contains("Falta $k en la configuración")) "el motivo no nombra $k que falta: $fallo"
+        }
     }
 
     # --- Recorrido del atajo -------------------------------------------------------------------------------------
@@ -805,17 +1070,18 @@ try {
         } finally { Parar $p }
     }
 
-    Prueba 'atajo: max_tokens, refusal y sin texto dejan el texto y el portapapeles; la clave se relee del registro' {
+    Prueba 'atajo: max_tokens, refusal y sin texto avisan y dejan el texto y el portapapeles; la clave se relee del registro' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
-            foreach ($caso in @(@('max_tokens', (Respuesta-Anthropic 'cortado' 'max_tokens')), @('refusal', (Respuesta-Anthropic 'no' 'refusal')),
-                    @('sin texto', @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'x'; signature = 'x' }) }))) {
+            foreach ($caso in @(@('max_tokens', (Respuesta-Anthropic 'cortado' 'max_tokens'), 'cortada por max_tokens'), @('refusal', (Respuesta-Anthropic 'no' 'refusal'), '(refusal)'),
+                    @('sin texto', @{ stop_reason = 'end_turn'; content = @(@{ type = 'thinking'; thinking = 'x'; signature = 'x' }) }, 'llegó vacía'))) {
                 Poner-Respuesta 200 $caso[1]
                 $antes = @(Envios).Count
                 $res = Disparar $p '^!e' 'atajo' 1500
                 Igual 1 (@(Envios).Count - $antes) "envíos con $($caso[0])"
                 Afirmar-SinCambios $res $caso[0]
+                Afirmar-Aviso $res $caso[2] $caso[0]
             }
             Poner-Respuesta 200 (Respuesta-Anthropic)
             $claveNueva = Nuevo-Centinela 'anthropic'
@@ -861,12 +1127,14 @@ try {
     foreach ($c in $combinaciones) {
         $localAtajo += "[$($c.Nombre)]`r`nhotkey=$($c.Hotkey)`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`nthinking=$($c.Thinking)`r`nfallbacks=$($c.Fallbacks)`r`n"
     }
-    $desconocidos = @(@('raro-thinking', '^+!F5', '^+!{F5}', 'thinking'), @('raro-fallbacks', '^+!F6', '^+!{F6}', 'fallbacks'), @('raro-provider', '^+!F7', '^+!{F7}', 'provider'))
-    foreach ($d in $desconocidos) { $localAtajo += "[$($d[0])]`r`nhotkey=$($d[1])`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`n$($d[3])=raro`r`n" }
+    $desconocidos = @(@('raro-thinking', '^+!F5', '^+!{F5}', 'thinking', 'raro'), @('raro-fallbacks', '^+!F6', '^+!{F6}', 'fallbacks', 'raro'),
+        @('raro-provider', '^+!F7', '^+!{F7}', 'provider', 'raro'), @('cero-timeout', '^+!F10', '^+!{F10}', 'timeout_s', '0'),
+        @('negativo-max', '^+!F11', '^+!{F11}', 'max_tokens', '-1'), @('texto-timeout', '^+!F12', '^+!{F12}', 'timeout_s', 'abc'))
+    foreach ($d in $desconocidos) { $localAtajo += "[$($d[0])]`r`nhotkey=$($d[1])`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`n$($d[3])=$($d[4])`r`n" }
     $localAtajo += "[plazo]`r`nhotkey=^+!F8`r`nprompt=pulir-espanol.md`r`nlabel=Probando`r`ntimeout_s=1`r`n"
 
     Prueba 'atajo: con config.local.ini cada combinación de thinking y fallbacks envía una vez lo de la entrada sin red' {
-        Escribir-LocalDelCheckout $localAtajo; $script:creoLocal = $true
+        Escribir-LocalDelCheckout $localAtajo
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
@@ -887,16 +1155,17 @@ try {
         } finally { Parar $p }
     }
 
-    Prueba 'atajo: un valor desconocido no envía, avisa nombrando la clave y deja el texto y el portapapeles' {
+    Prueba 'atajo: un valor desconocido o que no vale no envía, avisa nombrando la clave y deja el texto y el portapapeles' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-Anthropic)
             foreach ($d in $desconocidos) {
+                $que = "$($d[3])=$($d[4])"
                 $res = Disparar $p $d[2] 'atajo' 1500
-                Igual 0 (@(Envios).Count) "envíos con $($d[3])=raro"
-                Afirmar-SinCambios $res "$($d[3])=raro"
-                Afirmar (@($res.avisos | Where-Object { $_ -match [regex]::Escape("$($d[3])=raro") }).Count) "no apareció el aviso que nombra $($d[3])=raro (avisos: $($res.avisos -join ' / '))"
+                Igual 0 (@(Envios).Count) "envíos con $que"
+                Afirmar-SinCambios $res $que
+                Afirmar-Aviso $res "configuración: $que " $que
             }
         } finally { Parar $p }
     }
@@ -923,8 +1192,8 @@ try {
         $r
     }
 
-    Prueba 'atajo: con provider=openai envía una vez lo de la entrada sin red, con Bearer y la clave del registro' {
-        Escribir-LocalDelCheckout $localOpenAI; $script:creoLocal = $true
+    Prueba 'atajo: con provider=openai envía una vez lo de la entrada sin red, con Bearer y la clave del registro; incomplete y refusal avisan' {
+        Escribir-LocalDelCheckout $localOpenAI
         Poner-Clave $claveO
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio @{ TRANSFORMS_API_KEY = (Nuevo-Centinela 'openai') }
@@ -934,36 +1203,51 @@ try {
             Igual 1 (@(Envios).Count) 'envíos'
             Afirmar-Pegado $res 'RESULTADO DE PRUEBA' 'respuesta completa'
             Afirmar-IgualSinRed (@(Envios)[-1]) 'pulir' $claveO
-            $casos = @(@('incomplete', (Respuesta-OpenAI 'incomplete')), @('refusal', (Respuesta-OpenAI 'completed' @(@{ type = 'refusal'; refusal = 'No.' }))))
+            $casos = @(@('incomplete', (Respuesta-OpenAI 'incomplete'), 'incompleta (max_output_tokens)'),
+                @('refusal', (Respuesta-OpenAI 'completed' @(@{ type = 'refusal'; refusal = 'No.' })), 'OpenAI no procesó el texto (refusal)'))
             foreach ($caso in $casos) {
                 Poner-Respuesta 200 $caso[1]
                 $antes = @(Envios).Count
                 $res = Disparar $p '^!e' 'atajo' 1500
                 Igual 1 (@(Envios).Count - $antes) "envíos con $($caso[0])"
                 Afirmar-SinCambios $res $caso[0]
+                Afirmar-Aviso $res $caso[2] $caso[0]
             }
         } finally { Poner-Clave $claveA; Parar $p }
     }
 
-    Prueba 'atajo: guarda de proveedor, sin envíos y con el aviso que nombra a los dos' {
-        Escribir-LocalDelCheckout $localOpenAI; $script:creoLocal = $true
+    # En $localOpenAI, pulir (^!e) toma provider=openai de [general] y [anthro] (^+!F9) define provider=anthropic. El
+    # cuarto elemento dice de dónde sale provider en un cruce: con el de [general], el aviso manda a la guía; con el de
+    # la sección, la nombra y no manda a la guía, que solo escribe [general].
+    Prueba 'atajo: guarda de proveedor, sin envíos y con el aviso que nombra a los dos y, si provider es del transform, su sección' {
+        Escribir-LocalDelCheckout $localOpenAI
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
             Poner-Respuesta 200 (Respuesta-OpenAI)
-            $casos = @(@('clave de Anthropic con provider=openai', $claveA, '^!e', $true), @('clave de OpenAI con provider=anthropic', $claveO, '^+!{F9}', $true),
+            $casos = @(@('clave de Anthropic con provider=openai de [general]', $claveA, '^!e', 'general'), @('clave de OpenAI con provider=anthropic de [anthro]', $claveO, '^+!{F9}', 'seccion'),
                 @('clave de forma desconocida con provider=openai', (Nuevo-Centinela 'desconocida'), '^!e', $false),
                 @('clave de forma desconocida con provider=anthropic', (Nuevo-Centinela 'desconocida'), '^+!{F9}', $false),
                 @('clave de Anthropic, un espacio y una de OpenAI con provider=anthropic', "$claveA $claveO", '^+!{F9}', $false),
                 @('clave de OpenAI, un espacio y una de Anthropic con provider=openai', "$claveO $claveA", '^!e', $false),
-                @('clave de Anthropic y un salto de línea al final con provider=anthropic', "$claveA`n", '^+!{F9}', $false))
+                @('clave de Anthropic y un salto de línea al final con provider=anthropic', "$claveA`n", '^+!{F9}', $false),
+                @('clave de Anthropic seguida sin separación de una de OpenAI con provider=anthropic', "$claveA$claveO", '^+!{F9}', $false),
+                @('clave de OpenAI seguida sin separación de una de Anthropic con provider=openai', "$claveO$claveA", '^!e', $false))
             foreach ($c in $casos) {
                 Poner-Clave $c[1]
                 $res = Disparar $p $c[2] 'atajo' 1500
                 Igual 0 (@(Envios).Count) "envíos con $($c[0])"
                 Afirmar-SinCambios $res $c[0]
                 if ($c[3]) {
-                    Afirmar (@($res.avisos | Where-Object { $_ -match 'Anthropic' -and $_ -match 'OpenAI' -and $_ -match 'provider=' }).Count) "no apareció el aviso que nombra a los dos proveedores con $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                    $avisos = @($res.avisos | Where-Object { $_ -match 'Anthropic' -and $_ -match 'OpenAI' -and $_ -match 'provider=' })
+                    Afirmar $avisos.Count "no apareció el aviso que nombra a los dos proveedores con $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                    # El aviso del caso anterior puede seguir en pantalla: se busca el de este caso por lo que lo distingue.
+                    if ($c[3] -eq 'seccion') {
+                        $deSeccion = @($avisos | Where-Object { $_.Contains('[anthro]') })
+                        Afirmar ($deSeccion.Count -and -not @($deSeccion | Where-Object { $_.Contains('guía') }).Count) "el aviso no nombra la sección [anthro] o manda a la guía (avisos: $($avisos -join ' / '))"
+                    } else {
+                        Afirmar (@($avisos | Where-Object { $_.Contains('guía') }).Count -and -not @($avisos | Where-Object { $_.Contains('[pulir]') }).Count) "el aviso no manda a la guía o nombra una sección (avisos: $($avisos -join ' / '))"
+                    }
                 } else {
                     Afirmar (@($res.avisos | Where-Object { $_ -match 'sk-ant-' -and $_ -match 'TRANSFORMS_API_KEY' }).Count) "no apareció el aviso de clave desconocida con $($c[0]) (avisos: $($res.avisos -join ' / '))"
                 }
@@ -973,8 +1257,12 @@ try {
 
     # --- Instancia residente -------------------------------------------------------------------------------------
 
+    # transforms.ahk corre con el transporte real: sin clave guardada (ni en su entorno, que Info-Proceso limpia), un
+    # atajo pulsado por error mientras tanto solo avisa que falta la clave y no manda nada.
     Prueba 'instancia residente: la entrada sin red no cambia el PID de transforms.ahk' {
-        $p = [Diagnostics.Process]::Start((Info-Proceso @((Join-Path $raiz 'transforms.ahk')) $null $false))
+        Quitar-Clave | Out-Null
+        Afirmar (-not (Leer-EstadoClave).Existe) 'TRANSFORMS_API_KEY sigue guardada antes de arrancar transforms.ahk'
+        $p = [Diagnostics.Process]::Start((Info-Proceso @((Join-Path $raiz 'transforms.ahk'), $marcaProceso) $null $false))
         $script:procesos.Add($p)
         try {
             Start-Sleep -Milliseconds 1500
@@ -986,16 +1274,17 @@ try {
             Afirmar (-not $p.HasExited) 'transforms.ahk terminó después de la entrada sin red'
             $vivos = @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -match [regex]::Escape((Join-Path $raiz 'transforms.ahk')) })
             Igual $pidAntes (($vivos | ForEach-Object ProcessId) -join ',') 'PID de transforms.ahk'
-        } finally { Parar $p }
+        } finally { Parar $p; Poner-Clave $claveA }
     }
 } finally {
     foreach ($p in $script:procesos) { try { Parar $p } catch { } }
-    if ($creoLocal -or (Test-Path $rutaLocal)) { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
-    Reponer-Clave $estadoClave
+    # Cada paso sigue aunque otro falle; lo que no tiene la marca de la corrida queda como está y se avisa.
+    foreach ($paso in { Quitar-Local $rutaLocal }, { Quitar-Clave }, { Reponer-Salidas $salidas $salidasGuardadas }) {
+        try { & $paso | Out-Null } catch { Write-Warning $_.Exception.Message }
+    }
     $env:TRANSFORMS_API_KEY = $envOriginal
-    if (Test-Path $salidas) { Remove-Item $salidas -Recurse -Force }
-    if (Test-Path $salidasGuardadas) { Move-Item $salidasGuardadas $salidas }
     Remove-Item $temporal -Recurse -Force -ErrorAction SilentlyContinue
+    $mutex.ReleaseMutex()
 }
 
 $fallas = @($script:resultados | Where-Object { -not $_.Paso })

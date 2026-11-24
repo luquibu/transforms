@@ -1,3 +1,4 @@
 tests/salidas/
 config.local.ini
 *.backup-*
+tests/salidas.guardadas-por-pruebas/

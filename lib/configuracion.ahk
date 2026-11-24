@@ -4,6 +4,8 @@
 ; config.local.ini, si existe, se fusiona con config.ini por clave: cada clave suya pisa la de config.ini en la sección
 ; del mismo nombre y una sección que solo existe en el local se agrega. Después cada transform pisa los valores de [general].
 ; Un transform cuyo prompt no se puede leer queda como el Error que lo impidió, para que lo informe quien lo use.
+; Además de sus claves, cada configuración lleva transform (el nombre de la sección) y propias (el Map de las claves que
+; la sección define ella misma, de config.ini o de config.local.ini), para que un aviso diga de dónde salió un valor.
 LeerTransforms(raiz) {
     ini := LeerIni(raiz "\config.ini")
     if FileExist(raiz "\config.local.ini")
@@ -21,6 +23,8 @@ LeerTransforms(raiz) {
         cfg := ini["general"].Clone()
         for k, v in seccion
             cfg[k] := v
+        cfg["transform"] := nombre
+        cfg["propias"] := seccion
         try
             cfg["sistema"] := comun "`n`n" Trim(FileRead(raiz "\prompts\" cfg["prompt"], "UTF-8"), " `t`r`n")
         catch as e

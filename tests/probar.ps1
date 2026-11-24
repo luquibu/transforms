@@ -66,11 +66,28 @@ function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
     $cfg[$nombre]
 }
 
+# Las mismas reglas que NoVacio y EnteroPositivo de lib\pedido.ahk.
+function No-Vacio([hashtable]$cfg, [string]$nombre) {
+    if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }
+    if ($cfg[$nombre] -eq '') { throw "Valor no válido en la configuración: $nombre= (se admite un valor no vacío)." }
+    $cfg[$nombre]
+}
+
+function Entero-Positivo([hashtable]$cfg, [string]$nombre, [long]$maximo = 2147483647) {
+    if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }
+    $v = $cfg[$nombre]
+    if ($v -cnotmatch '^[0-9]{1,10}\z' -or [long]$v -lt 1 -or [long]$v -gt $maximo) {
+        throw "Valor no válido en la configuración: $nombre=$v (se admite un número entero entre 1 y $maximo)."
+    }
+    [int]$v
+}
+
 # Regla del comienzo de la clave, la misma que ProveedorDeClave de lib\proveedores.ahk: sk-ant- es de Anthropic; si no,
 # sk- es de OpenAI, salvo sk-or-, que es de OpenRouter. Devuelve el valor de provider, o $null si no es de ninguno.
-# Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos.
+# Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos, en la que el
+# comienzo de una clave (sk-) no vuelve a aparecer después del primer carácter.
 function Proveedor-DeClave([string]$c) {
-    if ($c -cnotmatch '^[A-Za-z0-9_-]+\z') { return $null }
+    if ($c -cnotmatch '^[A-Za-z0-9_-]+\z' -or $c.IndexOf('sk-', 1, [StringComparison]::Ordinal) -ge 0) { return $null }
     if ($c.StartsWith('sk-ant-', [StringComparison]::Ordinal)) { return 'anthropic' }
     if ($c.StartsWith('sk-', [StringComparison]::Ordinal) -and -not $c.StartsWith('sk-or-', [StringComparison]::Ordinal)) { return 'openai' }
     $null
@@ -79,15 +96,17 @@ $nombresProveedor = @{ anthropic = 'Anthropic'; openai = 'OpenAI' }
 
 # Pedido y lectura de la respuesta de cada proveedor. Son los de lib\proveedores.ahk: un cambio en el cuerpo, en los
 # encabezados o en la lectura de la respuesta va en los dos.
+# Devuelve @{Uri; Encabezados; Cuerpo; TimeoutSec}, o lanza un error si a la configuración le falta una clave
+# obligatoria o tiene un valor que el pedido no admite.
 function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
-    switch (Valor-De $cfg 'provider' @('anthropic', 'openai')) {
+    $pedido = switch (Valor-De $cfg 'provider' @('anthropic', 'openai')) {
         'anthropic' {
             $thinking = Valor-De $cfg 'thinking' @('auto', 'adaptive', 'between_tools', 'disabled')
             $fallbacks = Valor-De $cfg 'fallbacks' @('default', 'off')
             $cuerpo = @{
-                model         = $cfg.model
-                max_tokens    = [int]$cfg.max_tokens
-                output_config = @{ effort = $cfg.effort }
+                model         = No-Vacio $cfg 'model'
+                max_tokens    = Entero-Positivo $cfg 'max_tokens'
+                output_config = @{ effort = (No-Vacio $cfg 'effort') }
                 system        = @(@{ type = 'text'; text = $sistema; cache_control = @{ type = 'ephemeral' } })
                 messages      = @(@{ role = 'user'; content = $texto })
             }
@@ -102,16 +121,19 @@ function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
         # OpenAI, sin probar con una clave: lo mismo que la clase OpenAI de lib\proveedores.ahk.
         'openai' {
             $cuerpo = @{
-                model             = $cfg.model
+                model             = No-Vacio $cfg 'model'
                 instructions      = $sistema
                 input             = $texto
-                reasoning         = @{ effort = $cfg.effort }
-                max_output_tokens = [int]$cfg.max_tokens
+                reasoning         = @{ effort = (No-Vacio $cfg 'effort') }
+                max_output_tokens = Entero-Positivo $cfg 'max_tokens'
                 store             = $false
             }
             @{ Uri = 'https://api.openai.com/v1/responses'; Encabezados = @{ Authorization = "Bearer $clave" }; Cuerpo = $cuerpo }
         }
     }
+    # Invoke-RestMethod lee -TimeoutSec 0 como sin límite; el máximo es el de transforms (milisegundos en 32 bits).
+    $pedido.TimeoutSec = Entero-Positivo $cfg 'timeout_s' 2147483
+    $pedido
 }
 
 function Leer-Respuesta([hashtable]$cfg, $r) {
@@ -128,18 +150,23 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
         }
         'openai' {
             # Partes de los items message de la respuesta final: phase final_answer o sin phase (falta, null o vacía).
-            # Una parte output_text sin texto (falta, null, vacía o no es un string) deja la respuesta mal formada: no
-            # se guarda texto.
+            # Un mensaje final cuyo content no es una lista (un string, null o falta) o una parte output_text sin texto
+            # (falta, null, vacía o no es un string) dejan la respuesta mal formada: no se guarda texto.
+            $contenidoMalo = $false
             $partes = @(foreach ($item in @($r.output)) {
                     $fase = $item.phase
-                    if ($item.type -eq 'message' -and ($null -eq $fase -or ($fase -is [string] -and ($fase -eq '' -or $fase -ceq 'final_answer')))) { $item.content }
+                    if ($item.type -eq 'message' -and ($null -eq $fase -or ($fase -is [string] -and ($fase -eq '' -or $fase -ceq 'final_answer')))) {
+                        if ($item.content -is [array]) { $item.content } else { $contenidoMalo = $true }
+                    }
                 })
             $textos = @($partes | Where-Object type -eq 'output_text')
-            $malFormada = @($textos | Where-Object { -not ($_.text -is [string] -and $_.text -ne '') }).Count
+            $textoMalo = @($textos | Where-Object { -not ($_.text -is [string] -and $_.text -ne '') }).Count -gt 0
+            $malFormada = $contenidoMalo -or $textoMalo
             $stop = $r.status
             if ($r.status -eq 'incomplete') { $stop = "incomplete ($($r.incomplete_details.reason))" }
             if (@($partes | Where-Object type -eq 'refusal').Count) { $stop = "$stop, refusal" }
-            if ($malFormada) { $stop = "$stop, output_text sin texto" }
+            if ($contenidoMalo) { $stop = "$stop, content que no es una lista" }
+            if ($textoMalo) { $stop = "$stop, output_text sin texto" }
             [pscustomobject]@{
                 Texto     = $(if ($malFormada) { '' } else { $textos.text -join '' })
                 Stop      = $stop
@@ -163,7 +190,7 @@ function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
     }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-RestMethod -Method Post -Uri $pedido.Uri -Headers $pedido.Encabezados `
-        -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec ([int]$cfg.timeout_s)
+        -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec $pedido.TimeoutSec
     $reloj.Stop()
     $respuesta = Leer-Respuesta $cfg $r
     $respuesta | Add-Member Ms $reloj.ElapsedMilliseconds

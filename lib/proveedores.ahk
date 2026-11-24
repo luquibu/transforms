@@ -9,9 +9,10 @@
 ; Ninguno de los dos documenta con qué empiezan sus claves: es la convención observada.
 ; Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos: un
 ; valor con cualquier otro carácter (dos claves separadas por un espacio, un salto de línea) no es de ningún proveedor y
-; no se envía, porque viajaría entero en el encabezado.
+; no se envía, porque viajaría entero en el encabezado. Tampoco un valor en el que el comienzo de una clave (sk-)
+; vuelve a aparecer después del primer carácter: son dos claves pegadas, que también viajarían enteras.
 ProveedorDeClave(clave) {
-    if !RegExMatch(clave, "^[A-Za-z0-9_-]+\z")
+    if !RegExMatch(clave, "^[A-Za-z0-9_-]+\z") || InStr(clave, "sk-", true, 2)
         return ""
     if SubStr(clave, 1, 7) == "sk-ant-"
         return Anthropic
@@ -32,9 +33,9 @@ class Anthropic {
         thinking := ValorDe(cfg, "thinking", ["auto", "adaptive", "between_tools", "disabled"])
         fallbacks := ValorDe(cfg, "fallbacks", ["default", "off"])
         cuerpo := Map(
-            "model", cfg["model"],
-            "max_tokens", Integer(cfg["max_tokens"]),
-            "output_config", Map("effort", cfg["effort"]),
+            "model", NoVacio(cfg, "model"),
+            "max_tokens", EnteroPositivo(cfg, "max_tokens"),
+            "output_config", Map("effort", NoVacio(cfg, "effort")),
             "system", [Map("type", "text", "text", cfg["sistema"], "cache_control", Map("type", "ephemeral"))],
             "messages", [Map("role", "user", "content", texto)])
         if thinking != "auto"
@@ -47,20 +48,29 @@ class Anthropic {
         return {url: this.Url, encabezados: encabezados, cuerpo: cuerpo}
     }
 
+    ; Un content que no es una lista o un bloque text sin texto (falta o no es un string) dejan la respuesta mal formada.
     static Texto(estado, respuesta) {
         if estado != 200 {
             fallaApi := respuesta.Get("error", "")
-            detalle := fallaApi is Map && !ClaveRechazada(estado) ? fallaApi.Get("message", "") : ""
+            detalle := fallaApi is Map && !ClaveRechazada(estado) ? DetalleDelProveedor(fallaApi.Get("message", "")) : ""
             throw Error(MotivoHttp(estado) (detalle != "" ? ": " detalle : ""))
         }
         switch respuesta.Get("stop_reason", "") {
             case "refusal": throw Error("Claude no procesó el texto (refusal); quedó como estaba.")
             case "max_tokens": throw Error("La respuesta quedó cortada por max_tokens; el texto quedó como estaba.")
+            case "model_context_window_exceeded":
+                throw Error("La respuesta quedó cortada por la ventana de contexto del modelo (model_context_window_exceeded); el texto quedó como estaba.")
         }
+        contenido := respuesta.Get("content", "")
+        if !(contenido is Array)
+            throw MalFormada("Anthropic", "content no es una lista")
         resultado := ""
-        for bloque in respuesta.Get("content", [])
-            if bloque is Map && bloque.Get("type", "") = "text"
+        for bloque in contenido
+            if bloque is Map && bloque.Get("type", "") = "text" {
+                if !bloque.Has("text") || !(bloque["text"] is String)
+                    throw MalFormada("Anthropic", "un bloque text sin texto")
                 resultado .= bloque["text"]
+            }
         if Trim(resultado, " `t`r`n") = ""
             throw Error("La respuesta llegó vacía; el texto quedó como estaba.")
         return resultado
@@ -84,11 +94,11 @@ class OpenAI {
     ; thinking y fallbacks no se usan.
     static Pedido(cfg, clave, texto) {
         cuerpo := Map(
-            "model", cfg["model"],
+            "model", NoVacio(cfg, "model"),
             "instructions", cfg["sistema"],
             "input", texto,
-            "reasoning", Map("effort", cfg["effort"]),
-            "max_output_tokens", Integer(cfg["max_tokens"]),
+            "reasoning", Map("effort", NoVacio(cfg, "effort")),
+            "max_output_tokens", EnteroPositivo(cfg, "max_tokens"),
             "store", Json.Falso)
         encabezados := [["Content-Type", "application/json"], ["Authorization", "Bearer " clave]]
         return {url: this.Url, encabezados: encabezados, cuerpo: cuerpo}
@@ -97,12 +107,13 @@ class OpenAI {
     ; Solo se pega una respuesta con status "completed". El texto es la concatenación de las partes output_text de los
     ; items message de la respuesta final, con phase final_answer o sin phase; no siempre está en output[0].content[0].
     ; Un mensaje con otra fase (el comentario intermedio, commentary, o una desconocida) no cuenta. Una parte refusal es
-    ; un rechazo, y una parte output_text sin texto (falta, null, vacío o no es un string) deja la respuesta mal formada.
+    ; un rechazo. Dejan la respuesta mal formada un output que no es una lista, un mensaje final cuyo content no es una
+    ; lista (un string, null o falta) y una parte output_text sin texto (falta, null, vacío o no es un string).
     static Texto(estado, respuesta) {
         fallaApi := respuesta.Get("error", "")
         if !(fallaApi is Map)
             fallaApi := Map()
-        detalle := fallaApi.Get("message", "")
+        detalle := DetalleDelProveedor(fallaApi.Get("message", ""))
         if estado != 200 {
             if estado = 429 && this.SinCredito(fallaApi)
                 throw Error("OpenAI: la clave no tiene crédito o llegó a su límite de gasto (429). Cargalo o subí el límite en platform.openai.com.")
@@ -120,26 +131,36 @@ class OpenAI {
         }
         if status != "completed"
             throw Error("OpenAI no completó la respuesta (status " status (detalle != "" ? ": " detalle : "") "); el texto quedó como estaba.")
+        salida := respuesta.Get("output", "")
+        if !(salida is Array)
+            throw MalFormada("OpenAI", "output no es una lista")
         resultado := ""
         rechazo := false
-        malFormada := false
-        for item in respuesta.Get("output", [])
-            if item is Map && item.Get("type", "") = "message" && this.EsFinal(item)
-                for parte in item.Get("content", [])
-                    if parte is Map
-                        switch parte.Get("type", "") {
-                            case "output_text":
-                                texto := parte.Get("text", "")
-                                if texto is String && texto != ""
-                                    resultado .= texto
-                                else
-                                    malFormada := true
-                            case "refusal": rechazo := true
-                        }
+        motivoMalFormada := ""
+        for item in salida {
+            if !(item is Map && item.Get("type", "") = "message" && this.EsFinal(item))
+                continue
+            contenido := item.Get("content", "")
+            if !(contenido is Array) {
+                motivoMalFormada := "un mensaje cuyo content no es una lista"
+                continue
+            }
+            for parte in contenido
+                if parte is Map
+                    switch parte.Get("type", "") {
+                        case "output_text":
+                            texto := parte.Get("text", "")
+                            if texto is String && texto != ""
+                                resultado .= texto
+                            else
+                                motivoMalFormada := "una parte output_text sin texto"
+                        case "refusal": rechazo := true
+                    }
+        }
         if rechazo
             throw Error("OpenAI no procesó el texto (refusal); quedó como estaba.")
-        if malFormada
-            throw Error("La respuesta de OpenAI llegó mal formada (una parte output_text sin texto); el texto quedó como estaba.")
+        if motivoMalFormada != ""
+            throw MalFormada("OpenAI", motivoMalFormada)
         if Trim(resultado, " `t`r`n") = ""
             throw Error("La respuesta llegó vacía; el texto quedó como estaba.")
         return resultado
@@ -159,6 +180,19 @@ class OpenAI {
                 return true
         return false
     }
+}
+
+; El aviso de una respuesta que no tiene la forma que se espera del proveedor.
+MalFormada(proveedor, motivo) => Error("La respuesta de " proveedor " llegó mal formada (" motivo "); el texto quedó como estaba.")
+
+; El mensaje de error del proveedor tal como entra en el aviso, que es un tooltip: su primera línea, cortada a
+; DETALLE_MAXIMO caracteres. Un mensaje que no es un string no se muestra.
+DetalleDelProveedor(mensaje) {
+    static DETALLE_MAXIMO := 160
+    if !(mensaje is String) || Trim(mensaje, " `t`r`n") = ""
+        return ""
+    linea := PrimeraLinea(mensaje)
+    return StrLen(linea) > DETALLE_MAXIMO ? RTrim(SubStr(linea, 1, DETALLE_MAXIMO - 1)) "…" : linea
 }
 
 ; Con una clave rechazada (401) o sin permiso (403) el aviso no lleva el mensaje del proveedor, que puede citar parte de
