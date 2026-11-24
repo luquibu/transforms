@@ -5,7 +5,9 @@
 
 ; Conductor de las pruebas del atajo. Corre en un proceso distinto del de transforms: crea su ventana con un Edit,
 ; selecciona el texto, le da el foco, deja un valor de control en el portapapeles y dispara el atajo con entrada de
-; teclado sintética. Después junta lo que quedó: el texto del Edit, el portapapeles y los avisos de transforms.
+; teclado sintética. Después junta lo que quedó: el texto del Edit, si el portapapeles conserva el valor de control
+; (portapapelesIgual, 1 o 0; el contenido del portapapeles no va al resultado) y los avisos de transforms. Al salir,
+; también por un error, devuelve al portapapeles lo que tenía cuando arrancó.
 ;
 ; Uso: AutoHotkey64.exe conductor.ahk <plan.json> <resultado.json>
 ; El plan trae: atajo, texto, portapapeles, accion, log (envios.log del transporte de prueba), pid (de transforms),
@@ -15,6 +17,8 @@
 ;   ocupado  dispara, espera el envío, dispara atajo2 y cuenta los envíos nuevos; después pulsa Esc.
 ;   plazo    dispara y espera esperaMs sin hacer nada más.
 
+portapapelesInicial := ClipboardAll()
+OnExit((*) => (A_Clipboard := portapapelesInicial, 0))
 OnError((e, *) => (FileAppend("Error en el conductor: " e.Message " (línea " e.Line ")`n", "**", "UTF-8-RAW"), ExitApp(9), 1))
 
 plan := Json.Load(FileRead(A_Args[1], "UTF-8"))
@@ -69,7 +73,7 @@ if resultado["activa"] && resultado["foco"] && resultado["seleccion"] {
     }
 }
 resultado["textoFinal"] := campo.Value
-resultado["portapapeles"] := A_Clipboard
+resultado["portapapelesIgual"] := A_Clipboard == plan["portapapeles"] ? 1 : 0
 for aviso in avisos
     resultado["avisos"].Push(aviso)
 FileAppend(Json.Dump(resultado), A_Args[2], "UTF-8-RAW")

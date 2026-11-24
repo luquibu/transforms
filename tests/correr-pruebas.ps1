@@ -11,18 +11,22 @@ entrada sin red con una instancia de transforms.ahk corriendo.
 Requisitos: AutoHotkey v2 instalado; la sesión de escritorio de la cuenta, porque las pruebas del atajo crean una
 ventana, le dan el foco, usan el portapapeles y mandan teclas; ninguna instancia de transforms corriendo; ningún
 config.local.ini propio en este checkout (las pruebas escriben uno y lo borran); TRANSFORMS_API_KEY sin guardar en
-HKCU\Environment; el commit 11646f1 en la historia de git. Corre una sola corrida a la vez en la sesión.
+HKCU\Environment; el commit 11646f1 en la historia de git. Corre una sola corrida a la vez en la cuenta, también entre
+sesiones de Windows distintas.
 
 Las claves son centinelas que se generan en cada corrida y nunca se imprimen ni se guardan en archivos: se comparan por
 SHA256. Las pruebas escriben centinelas en TRANSFORMS_API_KEY de HKCU\Environment y nunca reemplazan ni borran un
-valor que no tenga la forma de sus centinelas: si al empezar la variable existe con otro valor, no corren. Mientras
-corren no hay que usar el teclado ni el mouse.
+valor que no escribió la corrida: si al empezar la variable existe, no corren. Mientras corren no hay que usar el
+teclado ni el mouse. El portapapeles vuelve a tener, después de cada atajo, lo que tenía antes.
 
-Todo lo que una corrida deja fuera de su carpeta temporal lleva una marca: los centinelas, por su forma; el
-config.local.ini, por su primera línea; tests\salidas, que se mueve a tests\salidas.guardadas-por-pruebas mientras
-corren, por un archivo dentro de la carpeta de prueba que la reemplaza; los procesos de AutoHotkey que quedan
-residentes, por un argumento. Si una corrida se corta (por ejemplo, al cerrar la consola), la siguiente quita al empezar
-lo que quedó, repone tests\salidas y lo dice.
+Cada corrida anota lo que crea en un registro propio, un JSON en %LOCALAPPDATA%\transforms-correr-pruebas: su carpeta
+temporal, cada proceso que arranca con su PID y su momento de inicio, el SHA256 de cada centinela que escribe, la
+subclave de HKCU\Software que crea (una nueva en cada corrida), el SHA256 de cada config.local.ini que escribe y el
+traslado de tests\salidas a tests\salidas.guardadas-por-pruebas. Al terminar quita todo eso y borra el registro. Si una
+corrida se corta (por ejemplo, al cerrar la consola), la siguiente quita al empezar solo lo que nombra un registro y
+sigue siendo lo que el registro dice, repone tests\salidas y lo informa. Lo que solo se parece a un resto de una corrida
+(una carpeta transforms-pruebas-* en %TEMP%, una subclave transforms-correr-pruebas*, un proceso de AutoHotkey con el
+argumento de las pruebas) queda como está y se informa.
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\correr-pruebas.ps1
@@ -102,26 +106,41 @@ function Sin-Claves($objeto, [string[]]$quitar) {
     $copia
 }
 
-# --- Marcas de lo que escribe una corrida ------------------------------------------------------------------------
+# --- Centinelas -----------------------------------------------------------------------------------------------------
 
 # Forma de los valores de TRANSFORMS_API_KEY que escriben las pruebas: uno o más centinelas de Nuevo-Centinela, pegados
-# o separados por espacios y saltos de línea.
+# o separados por espacios y saltos de línea. Poner-Clave solo escribe valores con esta forma; la forma no alcanza para
+# reemplazar ni borrar un valor: para eso su SHA256 tiene que estar en el registro de la corrida.
 $formaCentinelas = '^(?:(?:sk-(?:ant-|proj-|svcacct-|admin-|or-)?agm-(?:sk-)?sentinel-|agm-sentinel-clave-)[0-9a-f]{32}\s*)+\z'
 function Es-Centinela([string]$valor) { $valor -cmatch $formaCentinelas }
 
+# Primera línea del config.local.ini que escriben las pruebas, para quien lo abra. No sirve para reconocerlo: eso lo hace
+# el SHA256 anotado en el registro de la corrida.
 $marcaLocal = '; config.local.ini de tests\correr-pruebas.ps1: se borra al terminar la corrida o al empezar la siguiente.'
-$marcaSalidas = '.creada-por-correr-pruebas'
+# Archivo con el id de la corrida dentro de su carpeta temporal y de la tests\salidas de prueba: la carpeta sigue siendo
+# la que nombra el registro si el archivo tiene ese id.
+$marcaCorrida = '.corrida-de-correr-pruebas'
+# Argumento que llevan los procesos de AutoHotkey residentes. No lo usa el script: solo deja ver que un proceso que
+# ningún registro nombra se parece a uno de una corrida.
 $marcaProceso = 'transforms-correr-pruebas'
+$prefijoTemporal = 'transforms-pruebas-'
+$prefijoSubclave = 'Software\transforms-correr-pruebas-'
 
-# --- TRANSFORMS_API_KEY en el registro ---------------------------------------------------------------------------
+function Sha256-Archivo([string]$ruta) {
+    $h = [Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($ruta))
+    -join ($h | ForEach-Object { $_.ToString('X2') })
+}
+
+# --- TRANSFORMS_API_KEY en el registro de Windows ----------------------------------------------------------------
 # Se escribe con la API del registro y no con SetEnvironmentVariable, que avisa a Explorer: los programas que se abran
 # mientras corren las pruebas no heredan el centinela. $subclaveEntorno solo cambia en la prueba de estas funciones.
 
 $script:subclaveEntorno = 'Environment'
-function Abrir-Entorno([bool]$escribir) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:subclaveEntorno, $escribir) }
+function Abrir-Entorno([bool]$escribir, [string]$sub = $script:subclaveEntorno) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $escribir) }
 
-function Leer-EstadoClave() {
-    $k = Abrir-Entorno $false
+function Leer-EstadoClave([string]$sub = $script:subclaveEntorno) {
+    $k = Abrir-Entorno $false $sub
+    if (-not $k) { return @{ Existe = $false } }
     try {
         if ($k.GetValueNames() -contains 'TRANSFORMS_API_KEY') {
             @{ Existe = $true; Valor = $k.GetValue('TRANSFORMS_API_KEY', $null, 'DoNotExpandEnvironmentNames'); Tipo = $k.GetValueKind('TRANSFORMS_API_KEY') }
@@ -129,49 +148,91 @@ function Leer-EstadoClave() {
     } finally { $k.Close() }
 }
 
-$noReemplaza = 'TRANSFORMS_API_KEY existe en HKCU\Environment con un valor que no es un centinela de estas pruebas, que no reemplazan ni borran un valor que no escribieron.'
+function Borrar-Clave([string]$sub) {
+    $k = Abrir-Entorno $true $sub
+    try { $k.DeleteValue('TRANSFORMS_API_KEY', $false) } finally { $k.Close() }
+}
 
-# Escribe un centinela; lanza sin escribir si la variable tiene un valor que no es de las pruebas.
+$noReemplaza = 'TRANSFORMS_API_KEY existe en HKCU\Environment con un valor que no escribió esta corrida de las pruebas, que no reemplazan ni borran un valor que no escribieron.'
+
+# Escribe un centinela y anota su SHA256 antes de escribirlo; lanza sin escribir si la variable tiene un valor que no
+# escribió esta corrida.
 function Poner-Clave([string]$valor) {
     Afirmar (Es-Centinela $valor) 'Poner-Clave recibió un valor que no es un centinela.'
     $k = Abrir-Entorno $true
     try {
-        if ($k.GetValueNames() -contains 'TRANSFORMS_API_KEY' -and -not (Es-Centinela ([string]$k.GetValue('TRANSFORMS_API_KEY', $null, 'DoNotExpandEnvironmentNames')))) { throw $noReemplaza }
+        if ($k.GetValueNames() -contains 'TRANSFORMS_API_KEY' -and $script:registro.claves -cnotcontains (Sha256 ([string]$k.GetValue('TRANSFORMS_API_KEY', $null, 'DoNotExpandEnvironmentNames')))) { throw $noReemplaza }
+        $hash = Sha256 $valor
+        if ($script:registro.claves -cnotcontains $hash) { $script:registro.claves.Add($hash); Guardar-Registro }
         $k.SetValue('TRANSFORMS_API_KEY', $valor, [Microsoft.Win32.RegistryValueKind]::String)
     } finally { $k.Close() }
 }
 
-# Borra el centinela de TRANSFORMS_API_KEY, si hay uno, y devuelve qué quitó. Lanza sin tocar nada si la variable tiene
-# un valor que no es de las pruebas.
+# Borra TRANSFORMS_API_KEY si la escribió esta corrida y devuelve qué quitó. Lanza sin tocar nada si tiene otro valor.
 function Quitar-Clave() {
     $estado = Leer-EstadoClave
     if (-not $estado.Existe) { return }
-    if (-not (Es-Centinela ([string]$estado.Valor))) { throw $noReemplaza }
-    $k = Abrir-Entorno $true
-    try { $k.DeleteValue('TRANSFORMS_API_KEY', $false) } finally { $k.Close() }
-    'el centinela de TRANSFORMS_API_KEY en HKCU\Environment'
+    if ($script:registro.claves -cnotcontains (Sha256 ([string]$estado.Valor))) { throw $noReemplaza }
+    Borrar-Clave $script:subclaveEntorno
+    "el centinela de TRANSFORMS_API_KEY en HKCU\$script:subclaveEntorno"
 }
 
-# --- Restos de una corrida -----------------------------------------------------------------------------------------
-# Cada función quita lo que lleva la marca de una corrida y devuelve qué quitó; ante algo sin la marca lanza sin tocarlo.
-# Se usan al empezar, para lo que dejó una corrida cortada, y al terminar.
+# --- Registro de la corrida --------------------------------------------------------------------------------------
+# Lo que la corrida crea se anota antes de crearlo; un proceso, apenas arranca. El registro se reescribe entero en cada
+# cambio (primero en un .tmp), así que nunca queda a medio escribir.
 
-function Quitar-Local([string]$ruta) {
-    if (-not (Test-Path -LiteralPath $ruta)) { return }
-    if ((Get-Content -LiteralPath $ruta -TotalCount 1 -Encoding UTF8) -cne $marcaLocal) {
-        throw "Este checkout tiene un config.local.ini que no escribieron las pruebas, que escriben uno propio. Movelo antes de correrlas: $ruta"
+$script:dirRegistros = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'transforms-correr-pruebas'
+$script:procesos = New-Object System.Collections.Generic.List[object]
+$script:inicios = @{}
+
+function Nuevo-Registro([string]$id) {
+    [ordered]@{ id = $id; entorno = 'Environment'; temporales = (New-Object Collections.Generic.List[string]); procesos = @()
+        claves = (New-Object Collections.Generic.List[string]); subclaves = (New-Object Collections.Generic.List[string])
+        local = $null; localHashes = (New-Object Collections.Generic.List[string]); salidas = $null; guardadas = $null }
+}
+
+# Momento de inicio de un proceso como texto, para compararlo con el anotado; $null si ya no se puede leer.
+function Inicio-DeProceso($p) { try { [string]$p.StartTime.ToFileTimeUtc() } catch { $null } }
+
+function Guardar-Registro() {
+    $r = $script:registro
+    $r.procesos = @(foreach ($p in $script:procesos) {
+            if (-not $p.HasExited -and $script:inicios.ContainsKey($p.Id)) { [ordered]@{ id = $p.Id; inicio = $script:inicios[$p.Id]; ruta = $ahk } }
+        })
+    $tmp = "$($script:rutaRegistro).tmp"
+    [IO.File]::WriteAllText($tmp, ($r | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath $tmp $script:rutaRegistro -Force
+}
+
+function Anotar-Proceso([Diagnostics.Process]$p) {
+    $script:procesos.Add($p)
+    $inicio = Inicio-DeProceso $p
+    if ($inicio) { $script:inicios[$p.Id] = $inicio }
+    Guardar-Registro
+}
+
+function Escribir-LocalDelCheckout([string]$contenido) {
+    $todo = "$marcaLocal`r`n$contenido"
+    $hash = Sha256 $todo
+    if ($script:registro.local -ne $rutaLocal -or $script:registro.localHashes -cnotcontains $hash) {
+        $script:registro.local = $rutaLocal; $script:registro.localHashes.Add($hash); Guardar-Registro
     }
-    Remove-Item -LiteralPath $ruta
-    "el config.local.ini de prueba ($ruta)"
+    [IO.File]::WriteAllText($rutaLocal, $todo, (New-Object Text.UTF8Encoding $false))
 }
 
-# Deja en $salidas lo que había antes de la corrida: borra la carpeta de prueba (la que tiene la marca) y devuelve a su
-# lugar la carpeta movida a $guardadas.
-function Reponer-Salidas([string]$salidas, [string]$guardadas) {
-    $dePrueba = Test-Path -LiteralPath (Join-Path $salidas $marcaSalidas)
+function Es-DeCorrida([string]$carpeta, [string]$id) {
+    $m = Join-Path $carpeta $marcaCorrida
+    (Test-Path -LiteralPath $m -PathType Leaf) -and [IO.File]::ReadAllText($m) -ceq $id
+}
+
+# Deja en $salidas lo que había antes de la corrida $id: borra la carpeta de prueba (la que tiene la marca con ese id) y
+# devuelve a su lugar la carpeta movida a $guardadas. Devuelve qué hizo; lanza sin tocar nada si $salidas no es la de
+# prueba y $guardadas existe.
+function Reponer-Salidas([string]$salidas, [string]$guardadas, [string]$id) {
+    $dePrueba = Es-DeCorrida $salidas $id
     $hay = Test-Path -LiteralPath $salidas
     if (Test-Path -LiteralPath $guardadas) {
-        if ($hay -and -not $dePrueba) { throw "Están $salidas y $guardadas, que una corrida de las pruebas movió, y la primera no la crearon las pruebas. Revisalas y dejá una sola como $salidas." }
+        if ($hay -and -not $dePrueba) { throw "Están $salidas y $guardadas, que una corrida de las pruebas movió, y la primera no es la que creó esa corrida. Revisalas y dejá una sola como $salidas." }
         if ($dePrueba) { Remove-Item -LiteralPath $salidas -Recurse -Force }
         Move-Item -LiteralPath $guardadas $salidas
         "$salidas, repuesta desde $guardadas"
@@ -181,17 +242,96 @@ function Reponer-Salidas([string]$salidas, [string]$guardadas) {
     }
 }
 
-function Parar-ProcesosDeCorrida() {
-    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marcaProceso) })) {
-        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-        "el proceso de AutoHotkey $($p.ProcessId)"
+# Quita lo que nombra el registro $reg y sigue siendo lo que el registro dice. Devuelve Quitado y Dejado (lo que el
+# registro nombra pero ya no es lo que dice, que queda como está). Un error al quitar algo se lanza.
+function Limpiar-Registro($reg) {
+    $quitado = New-Object Collections.Generic.List[string]
+    $dejado = New-Object Collections.Generic.List[string]
+    $claves = @($reg.claves)
+    foreach ($p in @($reg.procesos)) {
+        $proc = Get-Process -Id $p.id -ErrorAction SilentlyContinue
+        # Un PID con otro inicio u otro ejecutable es otro proceso, que reusó el número.
+        if ($proc -and (Inicio-DeProceso $proc) -ceq [string]$p.inicio -and $proc.Path -and $proc.Path -eq $p.ruta) {
+            Stop-Process -Id $p.id -Force
+            $proc.WaitForExit(5000) | Out-Null
+            $quitado.Add("el proceso de AutoHotkey $($p.id)")
+        }
     }
+    if ($reg.entorno) {
+        $estado = Leer-EstadoClave $reg.entorno
+        if ($estado.Existe) {
+            if ($claves -ccontains (Sha256 ([string]$estado.Valor))) {
+                Borrar-Clave $reg.entorno
+                $quitado.Add("el centinela de TRANSFORMS_API_KEY en HKCU\$($reg.entorno)")
+            } else { $dejado.Add("TRANSFORMS_API_KEY en HKCU\$($reg.entorno), con un valor que la corrida no escribió") }
+        }
+    }
+    # Una subclave es la de la corrida si no tiene subclaves ni otro valor que TRANSFORMS_API_KEY.
+    foreach ($sub in @($reg.subclaves)) {
+        $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
+        if (-not $k) { continue }
+        try {
+            $propia = $k.SubKeyCount -eq 0 -and @($k.GetValueNames() | Where-Object { $_ -cne 'TRANSFORMS_API_KEY' }).Count -eq 0
+            if ($propia) { $k.DeleteValue('TRANSFORMS_API_KEY', $false) }
+        } finally { $k.Close() }
+        if ($propia) {
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($sub, $false)
+            $quitado.Add("la subclave HKCU\$sub")
+        } else { $dejado.Add("la subclave HKCU\$sub, que tiene algo que la corrida no puso") }
+    }
+    if ($reg.local -and (Test-Path -LiteralPath $reg.local)) {
+        if (@($reg.localHashes) -ccontains (Sha256-Archivo $reg.local)) {
+            Remove-Item -LiteralPath $reg.local
+            $quitado.Add("el config.local.ini de prueba ($($reg.local))")
+        } else { $dejado.Add("$($reg.local), cuyo contenido no es ninguno de los que escribió la corrida") }
+    }
+    if ($reg.salidas) {
+        try { $r = Reponer-Salidas $reg.salidas $reg.guardadas $reg.id; if ($r) { $quitado.Add($r) } } catch { $dejado.Add($_.Exception.Message) }
+    }
+    foreach ($t in @($reg.temporales)) {
+        if (-not (Test-Path -LiteralPath $t)) { continue }
+        if (Es-DeCorrida $t $reg.id) {
+            Remove-Item -LiteralPath $t -Recurse -Force
+            $quitado.Add("la carpeta temporal $t")
+        } else { $dejado.Add("la carpeta $t, que no tiene la marca de la corrida") }
+    }
+    [pscustomobject]@{ Quitado = $quitado; Dejado = $dejado }
 }
 
-function Quitar-Temporales() {
-    foreach ($d in @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'transforms-pruebas-*')) {
-        Remove-Item -LiteralPath $d.FullName -Recurse -Force
-        "la carpeta temporal $($d.FullName)"
+# Limpia lo que nombra cada registro de $script:dirRegistros, que son de corridas cortadas, y borra cada registro
+# procesado. Si al quitar algo hay un error, el registro queda para la corrida siguiente y el error se lanza.
+# Devuelve Quitado, Dejado y Nombrados (las rutas y subclaves que nombran los registros).
+function Limpiar-Registros() {
+    $res = [pscustomobject]@{ Quitado = (New-Object Collections.Generic.List[string]); Dejado = (New-Object Collections.Generic.List[string])
+        Nombrados = (New-Object Collections.Generic.List[string]) }
+    if (-not (Test-Path -LiteralPath $script:dirRegistros)) { return $res }
+    Remove-Item (Join-Path $script:dirRegistros '*.json.tmp') -ErrorAction SilentlyContinue
+    foreach ($f in @(Get-ChildItem -LiteralPath $script:dirRegistros -Filter '*.json' -File)) {
+        try { $reg = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json }
+        catch { throw "No se puede leer el registro de corrida $($f.FullName): $($_.Exception.Message)" }
+        foreach ($n in @($reg.temporales) + @($reg.subclaves) + @($reg.entorno, $reg.salidas, $reg.guardadas, $reg.local)) { if ($n) { $res.Nombrados.Add($n) } }
+        $r = Limpiar-Registro $reg
+        foreach ($x in $r.Quitado) { $res.Quitado.Add($x) }
+        foreach ($x in $r.Dejado) { $res.Dejado.Add($x) }
+        Remove-Item -LiteralPath $f.FullName
+    }
+    $res
+}
+
+# Lo que se parece a un resto de una corrida y no está en $nombrados (rutas y subclaves) ni en $pidsPropios. Solo se
+# informa.
+function Buscar-Parecidos([string[]]$nombrados, [int[]]$pidsPropios) {
+    foreach ($d in @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter "$prefijoTemporal*")) {
+        if ($nombrados -notcontains $d.FullName) { "la carpeta $($d.FullName)" }
+    }
+    $software = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software')
+    try {
+        foreach ($n in @($software.GetSubKeyNames() | Where-Object { $_ -like 'transforms-correr-pruebas*' })) {
+            if ($nombrados -notcontains "Software\$n") { "la subclave HKCU\Software\$n" }
+        }
+    } finally { $software.Close() }
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marcaProceso) })) {
+        if ($pidsPropios -notcontains $p.ProcessId) { "el proceso de AutoHotkey $($p.ProcessId)" }
     }
 }
 
@@ -230,7 +370,7 @@ function Info-Proceso([string[]]$argumentos, [hashtable]$entorno, [bool]$redirig
 # Corre un script de AutoHotkey que termina solo y devuelve su código de salida, su salida y sus errores.
 function Correr-Ahk([string[]]$argumentos, [int]$plazoMs = 30000) {
     $p = [Diagnostics.Process]::Start((Info-Proceso $argumentos $null $true))
-    $script:procesos.Add($p)
+    Anotar-Proceso $p
     $salida = $p.StandardOutput.ReadToEndAsync()
     $errores = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($plazoMs)) { $p.Kill(); throw "AutoHotkey no terminó en $plazoMs ms: $($argumentos -join ' ')" }
@@ -275,19 +415,14 @@ function Nueva-Raiz([string]$local, [switch]$ConBom, [string]$configIni) {
     $dir
 }
 
-function Escribir-LocalDelCheckout([string]$contenido) {
-    [IO.File]::WriteAllText($rutaLocal, "$marcaLocal`r`n$contenido", (New-Object Text.UTF8Encoding $false))
-}
-
 # --- Atajo -----------------------------------------------------------------------------------------------------
 
 function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
     Remove-Item (Join-Path $prueba 'listo') -ErrorAction SilentlyContinue
     $e = @{ TRANSFORMS_PRUEBA_DIR = $prueba }
     if ($entorno) { foreach ($n in $entorno.Keys) { $e[$n] = $entorno[$n] } }
-    # $marcaProceso no lo usa el script: marca el proceso para que una corrida siguiente lo encuentre si esta se corta.
     $p = [Diagnostics.Process]::Start((Info-Proceso @($script, $marcaProceso) $e $false))
-    $script:procesos.Add($p)
+    Anotar-Proceso $p
     $limite = (Get-Date).AddSeconds(15)
     while (-not (Test-Path (Join-Path $prueba 'listo'))) {
         if ($p.HasExited) { throw "El script de transforms terminó al arrancar (código $($p.ExitCode))." }
@@ -354,7 +489,7 @@ function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$acc
 
 function Afirmar-SinCambios($res, [string]$que) {
     Igual $textoAtajo $res.textoFinal "$que, texto de la ventana"
-    Igual $control $res.portapapeles "$que, portapapeles"
+    Igual 1 $res.portapapelesIgual "$que, portapapeles con el valor de control"
 }
 
 # El texto intacto solo no prueba que el atajo corrió: tiene que haber aparecido el aviso, que contiene $parte.
@@ -364,7 +499,7 @@ function Afirmar-Aviso($res, [string]$parte, [string]$que) {
 
 function Afirmar-Pegado($res, [string]$esperado, [string]$que) {
     Igual $esperado $res.textoFinal "$que, texto de la ventana"
-    Igual $control $res.portapapeles "$que, portapapeles restaurado"
+    Igual 1 $res.portapapelesIgual "$que, portapapeles restaurado al valor de control"
 }
 
 # Compara el envío que recibió el transporte con lo que imprime la entrada sin red para el mismo transform y texto.
@@ -404,104 +539,196 @@ $rutaLocal = Join-Path $raiz 'config.local.ini'
 $salidas = Join-Path $PSScriptRoot 'salidas'
 $salidasGuardadas = Join-Path $PSScriptRoot 'salidas.guardadas-por-pruebas'
 
-# Una corrida a la vez: la limpieza de abajo quitaría lo que está usando otra. Si la consola de una corrida se cerró, el
-# mutex queda abandonado y se toma igual.
-$mutex = New-Object Threading.Mutex($false, 'Local\transforms-correr-pruebas')
+# Una corrida a la vez en la cuenta: la limpieza de abajo quitaría lo que está usando otra. El candado está en el
+# espacio Global\ con el SID en el nombre, porque TRANSFORMS_API_KEY y los registros de corrida son de la cuenta y no de
+# la sesión de Windows. Si la consola de una corrida se cerró, el mutex queda abandonado y se toma igual.
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mutex = New-Object Threading.Mutex($false, "Global\transforms-correr-pruebas-$sid")
 try { $tengoMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $tengoMutex = $true }
-if (-not $tengoMutex) { throw 'Hay otra corrida de tests\correr-pruebas.ps1 en curso en esta sesión; esperá a que termine.' }
+if (-not $tengoMutex) { throw 'Hay otra corrida de tests\correr-pruebas.ps1 en curso en esta cuenta, en esta sesión de Windows o en otra; esperá a que termine.' }
 
-# Antes de tocar nada: lo que no es de las pruebas no se toca y la corrida no empieza.
-$estadoInicial = Leer-EstadoClave
-if ($estadoInicial.Existe -and -not (Es-Centinela ([string]$estadoInicial.Valor))) {
-    $mutex.ReleaseMutex()
-    throw "$noReemplaza Para correrlas, guardá ese valor en otro lado, borrá la variable y volvé a guardarlo al terminar."
-}
-if ((Test-Path $rutaLocal) -and (Get-Content -LiteralPath $rutaLocal -TotalCount 1 -Encoding UTF8) -cne $marcaLocal) {
-    $mutex.ReleaseMutex()
-    throw "Este checkout tiene config.local.ini; las pruebas escriben uno propio. Movelo antes de correrlas: $rutaLocal"
-}
-
-# Lo que dejó una corrida cortada.
 try {
-    $restos = @(Parar-ProcesosDeCorrida) + @(Quitar-Clave) + @(Quitar-Local $rutaLocal) + @(Reponer-Salidas $salidas $salidasGuardadas) + @(Quitar-Temporales)
+    # Lo que dejó una corrida cortada: solo lo que nombra su registro y sigue siendo lo que dice.
+    $limpieza = Limpiar-Registros
+    if ($limpieza.Quitado.Count) {
+        Write-Host 'Una corrida anterior se cortó; se quitó lo que dejó:'
+        foreach ($r in $limpieza.Quitado) { Write-Host "  - $r" }
+    }
+    $parecidos = @($limpieza.Dejado) + @(Buscar-Parecidos @($limpieza.Nombrados) @())
+    if ($parecidos.Count) {
+        Write-Host 'Esto parece de una corrida de las pruebas, pero ningún registro de corrida lo nombra tal como está; no se tocó:'
+        foreach ($r in $parecidos) { Write-Host "  - $r" }
+    }
+
+    # Antes de tocar nada: lo que no es de esta corrida no se toca y la corrida no empieza.
+    if ((Leer-EstadoClave).Existe) {
+        throw 'TRANSFORMS_API_KEY existe en HKCU\Environment y ningún registro de corrida lo nombra; las pruebas no reemplazan ni borran un valor que no escribieron. Para correrlas, guardá ese valor en otro lado, borrá la variable y volvé a guardarlo al terminar.'
+    }
+    if (Test-Path -LiteralPath $rutaLocal) { throw "Este checkout tiene config.local.ini; las pruebas escriben uno propio. Movelo antes de correrlas: $rutaLocal" }
+    if (Test-Path -LiteralPath $salidasGuardadas) { throw "Existe $salidasGuardadas, donde las pruebas guardan tests\salidas mientras corren. Revisala y dejá una sola carpeta como $salidas." }
+    $otras = @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -match 'transforms\.ahk|envoltorio\.ahk' })
+    if ($otras.Count) { throw "Hay una instancia de transforms corriendo (PID $($otras.ProcessId -join ', ')); cerrala antes de correr las pruebas." }
+
+    $idCorrida = Aleatorio
+    $script:registro = Nuevo-Registro $idCorrida
+    $script:rutaRegistro = Join-Path $script:dirRegistros "$idCorrida.json"
+    New-Item -ItemType Directory $script:dirRegistros -Force | Out-Null
+    $temporal = Join-Path ([IO.Path]::GetTempPath()) ($prefijoTemporal + $idCorrida)
+    $script:registro.temporales.Add($temporal)
+    Guardar-Registro
+    New-Item -ItemType Directory $temporal | Out-Null
+    [IO.File]::WriteAllText((Join-Path $temporal $marcaCorrida), $idCorrida)
 } catch { $mutex.ReleaseMutex(); throw }
-$restos = @($restos | Where-Object { $_ })
-if ($restos.Count) {
-    Write-Host 'Una corrida anterior se cortó; se quitó lo que dejó:'
-    foreach ($r in $restos) { Write-Host "  - $r" }
-}
-
-$otras = @(Get-CimInstance Win32_Process -Filter "Name like 'AutoHotkey%'" | Where-Object { $_.CommandLine -match 'transforms\.ahk|envoltorio\.ahk' })
-if ($otras.Count) { $mutex.ReleaseMutex(); throw "Hay una instancia de transforms corriendo (PID $($otras.ProcessId -join ', ')); cerrala antes de correr las pruebas." }
-
-$script:procesos = New-Object System.Collections.Generic.List[object]
-$temporal = Join-Path ([IO.Path]::GetTempPath()) ('transforms-pruebas-' + (Aleatorio))
 $prueba = Join-Path $temporal 'atajo'
 New-Item -ItemType Directory $prueba -Force | Out-Null
 $envOriginal = $env:TRANSFORMS_API_KEY
 
 try {
-    # tests\salidas se reemplaza por una carpeta marcada: probar.ps1 escribe ahí durante las pruebas.
+    # tests\salidas se reemplaza por una carpeta marcada con el id de la corrida: probar.ps1 escribe ahí durante las
+    # pruebas.
+    $script:registro.salidas = $salidas; $script:registro.guardadas = $salidasGuardadas
+    Guardar-Registro
     if (Test-Path $salidas) { Move-Item -LiteralPath $salidas $salidasGuardadas }
     New-Item -ItemType Directory $salidas | Out-Null
-    New-Item -ItemType File (Join-Path $salidas $marcaSalidas) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $salidas $marcaCorrida), $idCorrida)
     $claveA = Nuevo-Centinela 'anthropic'
     Poner-Clave $claveA
 
     # --- La corrida ----------------------------------------------------------------------------------------------
 
-    # Las funciones del registro trabajan sobre una subclave propia en lugar de Environment, y las de archivos sobre
-    # rutas temporales: la prueba no toca TRANSFORMS_API_KEY ni el checkout. El valor ajeno no tiene forma de clave.
-    Prueba 'corrida: no reemplaza un valor que no escribió y quita lo marcado que dejó una corrida cortada' {
-        $sub = 'Software\transforms-correr-pruebas'
+    # Las funciones del registro trabajan sobre una subclave propia de esta corrida en lugar de Environment: la prueba no
+    # toca TRANSFORMS_API_KEY. Un centinela que esta corrida no escribió tiene la forma, pero no está en su registro.
+    Prueba 'corrida: no reemplaza ni borra un valor que no escribió, aunque tenga la forma de un centinela' {
+        $sub = $prefijoSubclave + (Aleatorio)
+        $script:registro.subclaves.Add($sub); Guardar-Registro
         [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub).Close()
         $script:subclaveEntorno = $sub
         try {
-            $k = Abrir-Entorno $true
-            try { $k.SetValue('TRANSFORMS_API_KEY', 'valor-ajeno-' + (Aleatorio), [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
-            $ajeno = (Leer-EstadoClave).Valor
-            foreach ($paso in @(@('Poner-Clave', { Poner-Clave (Nuevo-Centinela 'anthropic') }), @('Quitar-Clave', { Quitar-Clave }))) {
-                $fallo = $null
-                try { & $paso[1] | Out-Null } catch { $fallo = $_.Exception.Message }
-                Afirmar ($fallo -and $fallo.Contains('no es un centinela')) "$($paso[0]) no se negó ante un valor ajeno: $fallo"
-                Igual $ajeno (Leer-EstadoClave).Valor "valor ajeno después de $($paso[0])"
-            }
-            foreach ($resto in "$claveA$claveA", "$claveA`n", (Nuevo-Centinela 'desconocida')) {
+            foreach ($ajeno in ('valor-ajeno-' + (Aleatorio)), (Nuevo-Centinela 'anthropic')) {
                 $k = Abrir-Entorno $true
-                try { $k.SetValue('TRANSFORMS_API_KEY', $resto, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
-                Afirmar (Quitar-Clave) 'Quitar-Clave no dijo qué quitó'
-                Afirmar (-not (Leer-EstadoClave).Existe) 'Quitar-Clave no borró el centinela'
+                try { $k.SetValue('TRANSFORMS_API_KEY', $ajeno, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
+                foreach ($paso in @(@('Poner-Clave', { Poner-Clave (Nuevo-Centinela 'anthropic') }), @('Quitar-Clave', { Quitar-Clave }))) {
+                    $fallo = $null
+                    try { & $paso[1] | Out-Null } catch { $fallo = $_.Exception.Message }
+                    Afirmar ($fallo -and $fallo.Contains('no escribió')) "$($paso[0]) no se negó ante un valor que la corrida no escribió: $fallo"
+                    Igual $ajeno (Leer-EstadoClave).Valor "valor ajeno después de $($paso[0])"
+                }
             }
+            Borrar-Clave $sub
+            $propia = Nuevo-Centinela 'anthropic'
+            Poner-Clave $propia
+            Igual $propia (Leer-EstadoClave).Valor 'centinela escrito por la corrida'
+            Afirmar (Quitar-Clave) 'Quitar-Clave no dijo qué quitó'
+            Afirmar (-not (Leer-EstadoClave).Existe) 'Quitar-Clave no borró el centinela que escribió la corrida'
         } finally {
             $script:subclaveEntorno = 'Environment'
             [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($sub, $false)
         }
+    }
 
-        $dir = Join-Path $temporal ('restos-' + (Aleatorio))
-        New-Item -ItemType Directory $dir | Out-Null
-        $local = Join-Path $dir 'config.local.ini'
-        [IO.File]::WriteAllText($local, "[general]`r`nmodel=propio`r`n", (New-Object Text.UTF8Encoding $false))
-        $fallo = $null
-        try { Quitar-Local $local | Out-Null } catch { $fallo = $_.Exception.Message }
-        Afirmar ($fallo -and (Test-Path $local)) 'Quitar-Local borró un config.local.ini sin la marca'
-        [IO.File]::WriteAllText($local, "$marcaLocal`r`n[general]`r`nmodel=de-prueba`r`n", (New-Object Text.UTF8Encoding $false))
-        Afirmar (Quitar-Local $local) 'Quitar-Local no dijo qué quitó'
-        Afirmar (-not (Test-Path $local)) 'Quitar-Local no borró el config.local.ini marcado'
+    # Dos registros falsos de corridas cortadas: lo que nombra el primero sigue siendo lo que dice; lo que nombra el
+    # segundo cambió (otro inicio del proceso, otro valor, otro contenido, sin la marca). Además hay una carpeta en
+    # %TEMP%, una subclave y un proceso que solo se parecen a los de una corrida. Todo lo que crea la prueba está en el
+    # registro de esta corrida o en su carpeta temporal.
+    Prueba 'corrida: al empezar quita solo lo que nombra el registro de una corrida cortada y sigue siendo lo que dice' {
+        $base = Join-Path $temporal ('restos-' + (Aleatorio))
+        $dirReg = Join-Path $base 'registros'
+        New-Item -ItemType Directory $dirReg | Out-Null
+        $dormir = Join-Path $base 'dormir.ahk'
+        [IO.File]::WriteAllText($dormir, "#NoTrayIcon`r`nSleep(60000)`r`nExitApp()`r`n", (New-Object Text.UTF8Encoding $false))
+        $procesosPrueba = foreach ($i in 1, 2) {
+            $p = [Diagnostics.Process]::Start((Info-Proceso @($dormir, $marcaProceso) $null $false))
+            Anotar-Proceso $p
+            $p
+        }
+        $subs = @(1..4 | ForEach-Object { $prefijoSubclave + (Aleatorio) })
+        $parecida = Join-Path ([IO.Path]::GetTempPath()) ($prefijoTemporal + 'parecida-' + (Aleatorio))
+        foreach ($s in $subs) { $script:registro.subclaves.Add($s) }
+        $script:registro.temporales.Add($parecida)
+        Guardar-Registro
+        try {
+            foreach ($s in $subs) { [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($s).Close() }
+            New-Item -ItemType Directory $parecida | Out-Null
+            [IO.File]::WriteAllText((Join-Path $parecida $marcaCorrida), $idCorrida)
+            $c1 = Nuevo-Centinela 'anthropic'; $c2 = Nuevo-Centinela 'anthropic'
+            foreach ($v in @(@($subs[0], 'TRANSFORMS_API_KEY', $c1), @($subs[1], 'TRANSFORMS_API_KEY', $c2), @($subs[2], 'TRANSFORMS_API_KEY', (Nuevo-Centinela 'openai')), @($subs[2], 'otro', 'x'))) {
+                $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($v[0], $true)
+                try { $k.SetValue($v[1], $v[2], [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
+            }
+            $ids = @(('r1-' + (Aleatorio)), ('r2-' + (Aleatorio)))
+            $dirs = @{}
+            foreach ($n in 't1', 't2', 'l1', 'l2', 's1', 's2', 's1\salidas.guardadas-por-pruebas', 's2\salidas.guardadas-por-pruebas', 's2\salidas') {
+                $dirs[$n] = Join-Path $base $n
+                New-Item -ItemType Directory $dirs[$n] -Force | Out-Null
+            }
+            [IO.File]::WriteAllText((Join-Path $dirs['t1'] $marcaCorrida), $ids[0])
+            [IO.File]::WriteAllText((Join-Path $dirs['t2'] $marcaCorrida), 'otra-corrida')
+            $local1 = Join-Path $dirs['l1'] 'config.local.ini'; $local2 = Join-Path $dirs['l2'] 'config.local.ini'
+            [IO.File]::WriteAllText($local1, "$marcaLocal`r`n[general]`r`nmodel=de-prueba`r`n", (New-Object Text.UTF8Encoding $false))
+            [IO.File]::WriteAllText($local2, "$marcaLocal`r`n[general]`r`nmodel=editado-a-mano`r`n", (New-Object Text.UTF8Encoding $false))
+            $sal1 = Join-Path $dirs['s1'] 'salidas'; $sal2 = Join-Path $dirs['s2'] 'salidas'
+            $guard1 = $dirs['s1\salidas.guardadas-por-pruebas']; $guard2 = $dirs['s2\salidas.guardadas-por-pruebas']
+            New-Item -ItemType Directory $sal1 | Out-Null
+            [IO.File]::WriteAllText((Join-Path $sal1 $marcaCorrida), $ids[0])
+            [IO.File]::WriteAllText((Join-Path $guard1 'propia.txt'), 'salida propia')
+            [IO.File]::WriteAllText((Join-Path $sal2 'nueva.txt'), 'escrita después del corte')
+            [IO.File]::WriteAllText((Join-Path $guard2 'propia.txt'), 'salida propia')
+            $registros = @(
+                [ordered]@{ id = $ids[0]; entorno = $subs[0]; temporales = @($dirs['t1'])
+                    procesos = @([ordered]@{ id = $procesosPrueba[0].Id; inicio = (Inicio-DeProceso $procesosPrueba[0]); ruta = $ahk })
+                    claves = @(Sha256 $c1); subclaves = @($subs[0]); local = $local1; localHashes = @(Sha256-Archivo $local1); salidas = $sal1; guardadas = $guard1 },
+                [ordered]@{ id = $ids[1]; entorno = $subs[1]; temporales = @($dirs['t2'])
+                    procesos = @([ordered]@{ id = $procesosPrueba[1].Id; inicio = '1'; ruta = $ahk })
+                    claves = @(Sha256 (Nuevo-Centinela 'anthropic')); subclaves = @($subs[2]); local = $local2; localHashes = @(Sha256 "$marcaLocal`r`n[general]`r`nmodel=de-prueba`r`n")
+                    salidas = $sal2; guardadas = $guard2 })
+            foreach ($r in $registros) { [IO.File]::WriteAllText((Join-Path $dirReg "$($r.id).json"), ($r | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false)) }
 
-        $sal = Join-Path $dir 'salidas'
-        $guardadas = Join-Path $dir 'salidas.guardadas-por-pruebas'
-        New-Item -ItemType Directory (Join-Path $guardadas 'pulir-espanol') | Out-Null
-        [IO.File]::WriteAllText((Join-Path $guardadas 'pulir-espanol\propia.txt'), 'salida propia')
-        New-Item -ItemType Directory $sal | Out-Null
-        [IO.File]::WriteAllText((Join-Path $sal 'nueva.txt'), 'escrita después del corte')
-        $fallo = $null
-        try { Reponer-Salidas $sal $guardadas | Out-Null } catch { $fallo = $_.Exception.Message }
-        Afirmar ($fallo -and (Test-Path (Join-Path $sal 'nueva.txt')) -and (Test-Path $guardadas)) 'Reponer-Salidas tocó una carpeta sin la marca'
-        Remove-Item (Join-Path $sal 'nueva.txt')
-        New-Item -ItemType File (Join-Path $sal $marcaSalidas) | Out-Null
-        Afirmar (Reponer-Salidas $sal $guardadas) 'Reponer-Salidas no dijo qué repuso'
-        Igual 'salida propia' ([IO.File]::ReadAllText((Join-Path $sal 'pulir-espanol\propia.txt'))) 'salida repuesta'
-        Afirmar (-not (Test-Path $guardadas) -and -not (Test-Path (Join-Path $sal $marcaSalidas))) 'quedó la carpeta movida o la marca'
+            $propio = $script:dirRegistros
+            $script:dirRegistros = $dirReg
+            try {
+                $res = Limpiar-Registros
+                $parecidos = @(Buscar-Parecidos (@($res.Nombrados) + $temporal) @())
+            } finally { $script:dirRegistros = $propio }
+
+            Igual 0 @(Get-ChildItem $dirReg -Filter '*.json').Count 'registros que quedaron'
+            Afirmar ($procesosPrueba[0].WaitForExit(5000)) 'no se paró el proceso que nombra el registro'
+            Afirmar (-not $procesosPrueba[1].HasExited) 'se paró un proceso con el PID del registro pero otro inicio'
+            Afirmar ($null -eq [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subs[0])) 'no se quitó la subclave que nombra el registro'
+            Igual $c2 (Leer-EstadoClave $subs[1]).Valor 'centinela que el registro no nombra'
+            $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subs[2])
+            try { Afirmar ($k -and $k.GetValue('otro') -ceq 'x') 'se tocó una subclave con un valor que la corrida no puso' } finally { if ($k) { $k.Close() } }
+            Afirmar (-not (Test-Path $dirs['t1']) -and (Test-Path $dirs['t2'])) 'carpetas temporales: se esperaba quitar solo la que tiene la marca de su corrida'
+            Afirmar (-not (Test-Path $local1) -and (Test-Path $local2)) 'config.local.ini: se esperaba quitar solo el que tiene un contenido anotado'
+            Igual 'salida propia' ([IO.File]::ReadAllText((Join-Path $sal1 'propia.txt'))) 'salida repuesta'
+            Afirmar (-not (Test-Path $guard1) -and -not (Test-Path (Join-Path $sal1 $marcaCorrida))) 'quedó la carpeta movida o la marca'
+            Afirmar ((Test-Path (Join-Path $sal2 'nueva.txt')) -and (Test-Path $guard2)) 'Reponer-Salidas tocó una carpeta sin la marca de su corrida'
+            foreach ($q in $subs[0], $dirs['t1'], $local1, $sal1, "AutoHotkey $($procesosPrueba[0].Id)") {
+                Afirmar (@($res.Quitado | Where-Object { $_.Contains($q) }).Count) "no se informó que se quitó $q (quitado: $($res.Quitado -join ' / '))"
+            }
+            foreach ($d in $subs[1], $subs[2], $dirs['t2'], $local2, $sal2) {
+                Afirmar (@($res.Dejado | Where-Object { $_.Contains($d) }).Count) "no se informó que quedó $d (dejado: $($res.Dejado -join ' / '))"
+            }
+            foreach ($d in $parecida, $subs[3], "AutoHotkey $($procesosPrueba[1].Id)") {
+                Afirmar (@($parecidos | Where-Object { $_.Contains($d) }).Count) "no se informó lo parecido $d (parecidos: $($parecidos -join ' / '))"
+            }
+            Afirmar ((Test-Path $parecida) -and [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subs[3])) 'se tocó algo que solo se parece a un resto de una corrida'
+        } finally {
+            foreach ($p in $procesosPrueba) { Parar $p }
+            foreach ($s in $subs) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($s, $false) }
+            Remove-Item -LiteralPath $parecida -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # TRANSFORMS_API_KEY y los registros de corrida son de la cuenta: el candado tiene que verse desde cualquier sesión de
+    # Windows de la cuenta, y eso solo pasa con un mutex en el espacio Global\.
+    Prueba 'corrida: el candado de la corrida vale para la cuenta en todas las sesiones de Windows' {
+        $nombre = "Global\transforms-correr-pruebas-$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+        $m = $null
+        $abierto = [Threading.Mutex]::TryOpenExisting($nombre, [ref]$m)
+        if ($m) { $m.Dispose() }
+        Afirmar $abierto "no existe el mutex $nombre mientras corre la corrida"
+        $otra = & powershell -NoProfile -NonInteractive -Command "`$m = New-Object Threading.Mutex(`$false, '$nombre'); try { `$m.WaitOne(0) } catch [Threading.AbandonedMutexException] { 'abandonado' }"
+        Igual 'False' "$otra".Trim() 'otro proceso tomó el candado de la corrida'
     }
 
     # --- Entrada sin red ---------------------------------------------------------------------------------------
@@ -697,11 +924,16 @@ try {
         }
     }
 
-    # El aviso es un tooltip: del mensaje del proveedor entra la primera línea, cortada.
+    # El aviso es un tooltip: del mensaje del proveedor entra la primera línea, cortada. Una línea termina también en un
+    # retorno de carro suelto.
     Prueba 'respuestas: el mensaje del proveedor entra en el aviso con su primera línea y cortado' {
         $largo = 'Mensaje largo ' + ('x' * 500)
         $multi = "Primera línea del error.`nSegunda línea con detalles.`nTercera."
+        $conRetorno = "Primera línea del error.`rSegunda línea con detalles."
         $casos = @(
+            @{ nombre = 'Anthropic 400 retorno de carro'; cfg = $cfgAnthropic; estado = 400; cuerpo = @{ type = 'error'; error = @{ type = 'invalid_request_error'; message = $conRetorno } } },
+            @{ nombre = 'OpenAI 400 retorno de carro'; cfg = $cfgOpenAI; estado = 400; cuerpo = @{ error = @{ type = 'invalid_request_error'; message = $conRetorno } } },
+            @{ nombre = 'OpenAI failed retorno de carro'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'failed'; error = @{ code = 'server_error'; message = $conRetorno }; output = @() } },
             @{ nombre = 'Anthropic 400 varias líneas'; cfg = $cfgAnthropic; estado = 400; cuerpo = @{ type = 'error'; error = @{ type = 'invalid_request_error'; message = $multi } } },
             @{ nombre = 'Anthropic 400 largo'; cfg = $cfgAnthropic; estado = 400; cuerpo = @{ type = 'error'; error = @{ type = 'invalid_request_error'; message = $largo } } },
             @{ nombre = 'OpenAI 400 varias líneas'; cfg = $cfgOpenAI; estado = 400; cuerpo = @{ error = @{ type = 'invalid_request_error'; message = $multi } } },
@@ -712,7 +944,7 @@ try {
         foreach ($n in $r.Keys) {
             $aviso = $r[$n].error
             Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar"
-            Afirmar ($aviso -and -not $aviso.Contains("`n")) "el aviso de $n tiene más de una línea: $aviso"
+            Afirmar ($aviso -and -not $aviso.Contains("`n") -and -not $aviso.Contains("`r")) "el aviso de $n tiene más de una línea: $aviso"
             if ($n -like '*largo') {
                 Afirmar ($aviso.Contains('Mensaje largo xxx') -and $aviso.Contains('…') -and $aviso.Length -le 220) "el aviso de $n no está cortado ($($aviso.Length) caracteres)"
             } else {
@@ -826,11 +1058,15 @@ try {
 
     # Sustituto de Invoke-RestMethod, definido en el ámbito que llama a probar.ps1: guarda el pedido (con la clave
     # cambiada por su SHA256) y devuelve una respuesta del proveedor de la URL para que el script termine, o el JSON de
-    # $respuestaDePrueba.Json si una prueba lo puso.
+    # $respuestaDePrueba.Json si una prueba lo puso. Con $respuestaDePrueba.Falla lanza el error que lanza el cmdlet real:
+    # @{ Redireccion = $true } el de Windows PowerShell ante una redirección con -MaximumRedirection 0 (sin el estado), y
+    # @{ Estado = <n>; Cuerpo = '<json>' } el de un error HTTP, con el estado en Exception.Response.StatusCode y el
+    # cuerpo del proveedor en ErrorDetails, como en Windows PowerShell y en PowerShell 7 (que entrega así también un 3xx).
     $capturasDePrueba = New-Object System.Collections.Generic.List[object]
-    $respuestaDePrueba = @{ Json = $null }
+    $respuestaDePrueba = @{ Json = $null; Falla = $null }
     function Invoke-RestMethod {
-        param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec)
+        [CmdletBinding()]
+        param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec, $MaximumRedirection)
         $encabezados = @{}
         foreach ($n in $Headers.Keys) {
             $v = $Headers[$n]
@@ -841,7 +1077,20 @@ try {
             $encabezados[$n] = $v
         }
         $capturasDePrueba.Add([pscustomobject]@{ Uri = $Uri; Encabezados = $encabezados; ContentType = $ContentType
-            Cuerpo = [Text.Encoding]::UTF8.GetString($Body) })
+            Cuerpo = [Text.Encoding]::UTF8.GetString($Body); MaximumRedirection = $MaximumRedirection })
+        if ($respuestaDePrueba.Falla) {
+            $f = $respuestaDePrueba.Falla
+            if ($f.Redireccion) {
+                $er = New-Object Management.Automation.ErrorRecord((New-Object InvalidOperationException), 'MaximumRedirectExceeded,Microsoft.PowerShell.Commands.InvokeRestMethodCommand', 'InvalidOperation', $null)
+                $er.ErrorDetails = New-Object Management.Automation.ErrorDetails 'The maximum redirection count has been exceeded.'
+            } else {
+                $ex = New-Object Exception "Response status code does not indicate success: $($f.Estado)."
+                Add-Member -InputObject $ex NoteProperty Response ([pscustomobject]@{ StatusCode = $f.Estado })
+                $er = New-Object Management.Automation.ErrorRecord($ex, 'WebCmdletWebResponseException,Microsoft.PowerShell.Commands.InvokeRestMethodCommand', 'InvalidOperation', $null)
+                if ($f.Cuerpo) { $er.ErrorDetails = New-Object Management.Automation.ErrorDetails $f.Cuerpo }
+            }
+            $PSCmdlet.ThrowTerminatingError($er)
+        }
         if ($respuestaDePrueba.Json) {
             $respuestaDePrueba.Json | ConvertFrom-Json
         } elseif ($Uri -like 'https://api.openai.com/*') {
@@ -932,30 +1181,118 @@ try {
         } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
-    Prueba 'probar.ps1: con OpenAI guarda solo el texto de la respuesta final y nada si una parte output_text no tiene texto' {
-        $uso = '"usage":{"input_tokens":10,"output_tokens":5,"input_tokens_details":{"cached_tokens":0}}'
+    # probar.ps1 aplica las reglas de aceptación del atajo: lo que el atajo no pegaría no se guarda ni vuelve a enviarse
+    # en la segunda pasada, y la salida lleva el aviso del atajo.
+    $localOpenAIProbar = "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"
+    Prueba 'probar.ps1: una respuesta que el atajo no pegaría no se guarda ni pasa a la segunda pasada, y la salida dice por qué' {
+        $usoA = '"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}'
+        $usoO = '"usage":{"input_tokens":10,"output_tokens":5,"input_tokens_details":{"cached_tokens":0}}'
         $casos = @(
-            @{ Que = 'fase desconocida y final'; Esperado = 'Texto final'
-                Json = '{"status":"completed","output":[{"type":"message","phase":"otra_fase","content":[{"type":"output_text","text":"Borrador. "}]},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Texto final"}]}],' + $uso + '}' },
-            @{ Que = 'parte sin texto'; Esperado = ''; Stop = 'output_text sin texto'
-                Json = '{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"parcial"},{"type":"output_text"}]}],' + $uso + '}' },
-            @{ Que = 'content string'; Esperado = ''; Stop = 'content que no es una lista'
-                Json = '{"status":"completed","output":[{"type":"message","content":"Hola"}],' + $uso + '}' }
+            @{ Que = 'Anthropic cortada por max_tokens'; Provider = 'anthropic'; Motivo = 'cortada por max_tokens'
+                Json = '{"stop_reason":"max_tokens","content":[{"type":"text","text":"cortad"}],' + $usoA + '}' },
+            @{ Que = 'Anthropic cortada por la ventana de contexto'; Provider = 'anthropic'; Motivo = '(model_context_window_exceeded)'
+                Json = '{"stop_reason":"model_context_window_exceeded","content":[{"type":"text","text":"cortad"}],' + $usoA + '}' },
+            @{ Que = 'Anthropic con content que no es una lista'; Provider = 'anthropic'; Motivo = 'mal formada (content no es una lista)'
+                Json = '{"stop_reason":"end_turn","content":"Hola",' + $usoA + '}' },
+            @{ Que = 'Anthropic con refusal'; Provider = 'anthropic'; Motivo = 'no procesó el texto (refusal)'
+                Json = '{"stop_reason":"refusal","content":[{"type":"text","text":"no"}],' + $usoA + '}' },
+            @{ Que = 'Anthropic completa'; Provider = 'anthropic'; Esperado = 'Texto aceptado'
+                Json = '{"stop_reason":"end_turn","content":[{"type":"text","text":"Texto aceptado"}],' + $usoA + '}' },
+            @{ Que = 'OpenAI incompleta con texto'; Provider = 'openai'; Motivo = 'incompleta (max_output_tokens)'
+                Json = '{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"cortad"}]}],' + $usoO + '}' },
+            @{ Que = 'OpenAI con output que no es una lista'; Provider = 'openai'; Motivo = 'mal formada (output no es una lista)'
+                Json = '{"status":"completed","output":"Hola",' + $usoO + '}' },
+            @{ Que = 'OpenAI con content que no es una lista'; Provider = 'openai'; Motivo = 'mal formada (un mensaje cuyo content no es una lista)'
+                Json = '{"status":"completed","output":[{"type":"message","content":"Hola"}],' + $usoO + '}' },
+            @{ Que = 'OpenAI con una parte output_text sin texto'; Provider = 'openai'; Motivo = 'mal formada (una parte output_text sin texto)'
+                Json = '{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"parcial"},{"type":"output_text"}]}],' + $usoO + '}' },
+            @{ Que = 'OpenAI con status failed'; Provider = 'openai'; Motivo = 'no completó la respuesta (status failed: Fallo interno.)'
+                Json = '{"status":"failed","error":{"code":"server_error","message":"Fallo interno.\rDetalle"},"output":[],' + $usoO + '}' },
+            @{ Que = 'OpenAI con un mensaje de fase desconocida y el final'; Provider = 'openai'; Esperado = 'Texto final'
+                Json = '{"status":"completed","output":[{"type":"message","phase":"otra_fase","content":[{"type":"output_text","text":"Borrador. "}]},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Texto final"}]}],' + $usoO + '}' }
         )
         $salida = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.txt'
+        $salida2 = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.2.txt'
         try {
-            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"
-            Poner-Clave $claveO
             foreach ($c in $casos) {
+                if ($c.Provider -eq 'openai') { Escribir-LocalDelCheckout $localOpenAIProbar; Poner-Clave $claveO }
+                else { Remove-Item $rutaLocal -ErrorAction SilentlyContinue; Poner-Clave $claveA }
                 $respuestaDePrueba.Json = $c.Json
                 $capturasDePrueba.Clear()
-                Remove-Item $salida -ErrorAction SilentlyContinue
-                $tabla = & $probar -Solo pulir-espanol -Casos $casosCorto | Out-String
-                Igual 1 $capturasDePrueba.Count "envíos con $($c.Que)"
-                Igual $c.Esperado ([IO.File]::ReadAllText($salida)) "salida guardada con $($c.Que)"
-                if ($c.Stop) { Afirmar ($tabla.Contains($c.Stop)) "la tabla no dice '$($c.Stop)' con $($c.Que): $tabla" }
+                Remove-Item $salida, $salida2 -ErrorAction SilentlyContinue
+                $tabla = & $probar -Solo pulir-espanol -Casos $casosCorto -SegundaPasada | Out-String
+                if ($c.Esperado) {
+                    Igual 2 $capturasDePrueba.Count "envíos con $($c.Que) y -SegundaPasada"
+                    Igual $c.Esperado ([IO.File]::ReadAllText($salida)) "salida guardada con $($c.Que)"
+                    Igual $c.Esperado ([IO.File]::ReadAllText($salida2)) "salida de la segunda pasada con $($c.Que)"
+                } else {
+                    Igual 1 $capturasDePrueba.Count "envíos con $($c.Que) y -SegundaPasada"
+                    Afirmar (-not (Test-Path $salida) -and -not (Test-Path $salida2)) "se guardó la salida de $($c.Que)"
+                    Afirmar ($tabla.Contains($c.Motivo)) "la salida no dice '$($c.Motivo)' con $($c.Que): $tabla"
+                    Afirmar (-not $tabla.Contains('Detalle')) "la salida de $($c.Que) muestra más que la primera línea del mensaje del proveedor: $tabla"
+                }
             }
         } finally { $respuestaDePrueba.Json = $null; Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Windows PowerShell reenvía x-api-key al host que nombra una redirección, y el error de Invoke-RestMethod imprime el
+    # cuerpo del proveedor. El cuerpo de prueba lleva un texto que no puede aparecer en el motivo de 401 y 403.
+    Prueba 'probar.ps1: no sigue redirecciones y avisa un 3xx o un error HTTP con el motivo del atajo, sin el mensaje del proveedor con 401 y 403' {
+        $citado = 'clave-citada-' + (Aleatorio)
+        $casos = @(
+            @{ Que = 'redirección en Windows PowerShell'; Provider = 'anthropic'; Falla = @{ Redireccion = $true }; Contiene = 'La API respondió con una redirección, que no se sigue' },
+            @{ Que = '302 en PowerShell 7'; Provider = 'anthropic'; Falla = @{ Estado = 302 }; Contiene = 'La API respondió con una redirección (302), que no se sigue' },
+            @{ Que = '307 de OpenAI'; Provider = 'openai'; Falla = @{ Estado = 307 }; Contiene = 'OpenAI: La API respondió con una redirección (307), que no se sigue' },
+            @{ Que = '400 con dos líneas'; Provider = 'anthropic'; Contiene = 'La API rechazó el pedido (400): Primera línea del error.'; NoContiene = 'Segunda'
+                Falla = @{ Estado = 400; Cuerpo = '{"type":"error","error":{"type":"invalid_request_error","message":"Primera línea del error.\rSegunda línea"}}' } }
+        )
+        foreach ($estado in 401, 403) {
+            $casos += @{ Que = "Anthropic $estado"; Provider = 'anthropic'; Contiene = "($estado)"; NoContiene = $citado
+                Falla = @{ Estado = $estado; Cuerpo = '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key ' + $citado + '"}}' } }
+            $casos += @{ Que = "OpenAI $estado"; Provider = 'openai'; Contiene = "OpenAI: "; NoContiene = $citado
+                Falla = @{ Estado = $estado; Cuerpo = '{"error":{"type":"invalid_request_error","code":"invalid_api_key","message":"Incorrect API key provided: ' + $citado + '"}}' } }
+        }
+        $salida = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.txt'
+        try {
+            foreach ($c in $casos) {
+                if ($c.Provider -eq 'openai') { Escribir-LocalDelCheckout $localOpenAIProbar; Poner-Clave $claveO }
+                else { Remove-Item $rutaLocal -ErrorAction SilentlyContinue; Poner-Clave $claveA }
+                $respuestaDePrueba.Falla = $c.Falla
+                $capturasDePrueba.Clear()
+                Remove-Item $salida -ErrorAction SilentlyContinue
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                Igual 1 $capturasDePrueba.Count "envíos con $($c.Que)"
+                Igual '0' "$($capturasDePrueba[0].MaximumRedirection)" "-MaximumRedirection con $($c.Que)"
+                Afirmar ($fallo -and $fallo.Contains($c.Contiene)) "el motivo con $($c.Que) no dice '$($c.Contiene)': $fallo"
+                if ($c.NoContiene) { Afirmar (-not $fallo.Contains($c.NoContiene)) "el motivo con $($c.Que) muestra el mensaje del proveedor: $fallo" }
+                Afirmar (-not (Test-Path $salida)) "se guardó una salida con $($c.Que)"
+            }
+        } finally { $respuestaDePrueba.Falla = $null; Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # LeerIni recorta con Trim de AutoHotkey, que solo quita espacios y tabulaciones: un valor seguido de un espacio duro
+    # u otro blanco de Unicode lo conserva, y probar.ps1 tiene que leerlo igual.
+    Prueba 'probar.ps1: del config.local.ini recorta solo espacios y tabulaciones, como la entrada sin red' {
+        $duro = [string][char]0x00A0
+        $eme = [string][char]0x2003
+        try {
+            Escribir-LocalDelCheckout "[general]`r`nmodel=modelo-blanco$duro`r`neffort=high`t `r`n"
+            $capturasDePrueba.Clear()
+            & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+            Igual 1 $capturasDePrueba.Count 'envíos con un model seguido de un espacio duro'
+            $cuerpo = $capturasDePrueba[0].Cuerpo | ConvertFrom-Json
+            Igual "modelo-blanco$duro" $cuerpo.model 'model seguido de un espacio duro'
+            Igual 'high' $cuerpo.output_config.effort 'effort seguido de una tabulación y un espacio'
+            Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('system', 'messages') @('x-api-key', 'content-type') $claveA
+            Escribir-LocalDelCheckout "[general]`r`nprovider=anthropic$eme`r`n"
+            Igual 3 (Pedido-SinRed 'pulir').Codigo 'código de la entrada sin red con provider seguido de un espacio eme'
+            $capturasDePrueba.Clear()
+            $fallo = $null
+            try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+            Igual 0 $capturasDePrueba.Count 'envíos con provider seguido de un espacio eme'
+            Afirmar ($fallo -and $fallo.Contains('Valor no válido en la configuración: provider=')) "el motivo no nombra provider: $fallo"
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
     # Dos claves pegadas sin separación: cada comienzo que nombra el tipo de clave va como segunda clave y, cuando la
@@ -1055,6 +1392,32 @@ try {
     }
 
     # --- Recorrido del atajo -------------------------------------------------------------------------------------
+
+    # El conductor corre dentro de un script que pone un valor propio en el portapapeles antes y lo lee después; ese
+    # script devuelve al salir lo que el portapapeles tenía, para no dejar valores de prueba.
+    Prueba 'atajo: el conductor no escribe el portapapeles en su resultado y al salir lo deja como estaba' {
+        $envoltura = Join-Path $temporal 'portapapeles-conductor.ahk'
+        $fuente = @(
+            '#Requires AutoHotkey v2.0', '#NoTrayIcon',
+            'guardado := ClipboardAll()', 'OnExit((*) => (A_Clipboard := guardado, 0))',
+            'A_Clipboard := A_Args[4]', 'ClipWait(2)',
+            'codigo := RunWait(''"'' A_AhkPath ''" /ErrorStdOut "'' A_Args[1] ''" "'' A_Args[2] ''" "'' A_Args[3] ''"'')',
+            'FileAppend(codigo " " (A_Clipboard == A_Args[4] ? "igual" : "distinto"), "*", "UTF-8-RAW")', 'ExitApp(0)') -join "`r`n"
+        [IO.File]::WriteAllText($envoltura, $fuente, (New-Object Text.UTF8Encoding $false))
+        $antes = 'antes-' + (Aleatorio)
+        $control = 'control-' + (Aleatorio)
+        $rutaPlan = Join-Path $temporal 'plan-portapapeles.json'
+        $rutaResultado = Join-Path $temporal 'resultado-portapapeles.json'
+        $plan = @{ atajo = '{Shift}'; atajo2 = ''; texto = $textoAtajo; portapapeles = $control; accion = 'plazo'
+            log = (Join-Path $temporal 'sin-envios.log'); pid = $PID; esperaMs = 200 } | ConvertTo-Json
+        [IO.File]::WriteAllText($rutaPlan, $plan, (New-Object Text.UTF8Encoding $false))
+        $r = Correr-Ahk @($envoltura, (Join-Path $PSScriptRoot 'atajo\conductor.ahk'), $rutaPlan, $rutaResultado, $antes)
+        Igual 0 $r.Codigo "código de la envoltura ($($r.Errores))"
+        Igual '0 igual' $r.Salida.Trim() 'código del conductor y portapapeles después del conductor'
+        $texto = [IO.File]::ReadAllText($rutaResultado)
+        Afirmar (-not $texto.Contains($control) -and -not $texto.Contains($antes)) "el resultado del conductor tiene el contenido del portapapeles: $texto"
+        Igual 1 ($texto | ConvertFrom-Json).portapapelesIgual 'portapapelesIgual'
+    }
 
     $referencia = @{}
     Prueba "atajo: referencia de $commitBase, un envío por invocación" {
@@ -1327,7 +1690,7 @@ try {
         Quitar-Clave | Out-Null
         Afirmar (-not (Leer-EstadoClave).Existe) 'TRANSFORMS_API_KEY sigue guardada antes de arrancar transforms.ahk'
         $p = [Diagnostics.Process]::Start((Info-Proceso @((Join-Path $raiz 'transforms.ahk'), $marcaProceso) $null $false))
-        $script:procesos.Add($p)
+        Anotar-Proceso $p
         try {
             Start-Sleep -Milliseconds 1500
             Afirmar (-not $p.HasExited) 'transforms.ahk no quedó corriendo'
@@ -1342,12 +1705,15 @@ try {
     }
 } finally {
     foreach ($p in $script:procesos) { try { Parar $p } catch { } }
-    # Cada paso sigue aunque otro falle; lo que no tiene la marca de la corrida queda como está y se avisa.
-    foreach ($paso in { Quitar-Local $rutaLocal }, { Quitar-Clave }, { Reponer-Salidas $salidas $salidasGuardadas }) {
-        try { & $paso | Out-Null } catch { Write-Warning $_.Exception.Message }
-    }
     $env:TRANSFORMS_API_KEY = $envOriginal
-    Remove-Item $temporal -Recurse -Force -ErrorAction SilentlyContinue
+    # Lo que el registro de la corrida nombra y ya no es lo que dice queda como está y se avisa. Si algo no se pudo
+    # quitar, el registro queda para que lo quite la corrida siguiente.
+    try {
+        $fin = Limpiar-Registro $script:registro
+        foreach ($r in $fin.Dejado) { Write-Warning "No se quitó $r." }
+        Remove-Item -LiteralPath $script:rutaRegistro
+        if (-not (Get-ChildItem -LiteralPath $script:dirRegistros -Force)) { Remove-Item -LiteralPath $script:dirRegistros }
+    } catch { Write-Warning "$($_.Exception.Message) El registro $($script:rutaRegistro) queda para la corrida siguiente." }
     $mutex.ReleaseMutex()
 }
 

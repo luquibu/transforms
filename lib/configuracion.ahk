@@ -34,6 +34,8 @@ LeerTransforms(raiz) {
     return transforms
 }
 
+; Recorta solo espacios y tabulaciones, que es lo que quita Trim sin segundo argumento; Leer-Ini de tests\probar.ps1
+; recorta lo mismo.
 LeerIni(ruta) {
     ini := Map()
     seccion := ""

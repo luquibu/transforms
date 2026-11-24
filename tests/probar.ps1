@@ -1,13 +1,17 @@
 ﻿<#
 .SYNOPSIS
 Corre los casos de tests\casos contra la API del proveedor configurado (Anthropic u OpenAI) con la misma configuración que transforms.ahk
-(config.ini fusionado con config.local.ini) y guarda cada salida en tests\salidas\<prompt>\ para revisarla.
+(config.ini fusionado con config.local.ini) y guarda cada salida en tests\salidas\<prompt>\ para revisarla. Como el atajo,
+solo acepta una respuesta que el atajo pegaría: de las otras (cortada, rechazada, incompleta, sin texto o mal formada) no
+guarda nada, no hace la segunda pasada y escribe debajo de la tabla el aviso del atajo. No sigue redirecciones, y un error
+HTTP o una redirección cortan la corrida con el aviso del atajo, sin el mensaje del proveedor con 401 y 403.
 
 .PARAMETER Solo
 Nombre del prompt (por ejemplo pulir-espanol) para correr solo sus casos.
 
 .PARAMETER SegundaPasada
-Vuelve a aplicar el prompt sobre su propia salida (<caso>.2.txt) para ver si cambia poco o nada.
+Vuelve a aplicar el prompt sobre su propia salida (<caso>.2.txt) para ver si cambia poco o nada, si la primera respuesta
+se aceptó.
 
 .PARAMETER ArchivoClave
 Archivo con la clave de API. Sin este parámetro se usa TRANSFORMS_API_KEY como en transforms.ahk: primero el valor
@@ -37,13 +41,17 @@ if (-not $clave) { throw 'Falta la clave: guardá TRANSFORMS_API_KEY o pasá -Ar
 # [general]. Un @{} ignoraría mayúsculas y fusionaría distinto que transforms.
 function Nueva-Tabla() { New-Object Collections.Hashtable ([StringComparer]::Ordinal) }
 
+# Lee como LeerIni (lib\configuracion.ahk): parte el archivo en los saltos de línea, quita los retornos de carro de los
+# extremos de cada línea y recorta solo espacios y tabulaciones, como Trim de AutoHotkey. String.Trim() sin argumentos
+# quitaría también otros blancos de Unicode, como el espacio duro, y aceptaría un valor que transforms rechaza.
+$blancosIni = [char[]]" `t"
 function Leer-Ini([string]$ruta) {
     $ini = Nueva-Tabla; $seccion = $null
-    foreach ($linea in Get-Content $ruta -Encoding utf8) {
-        $l = $linea.Trim()
+    foreach ($linea in [IO.File]::ReadAllText($ruta, (New-Object Text.UTF8Encoding $false)).Split("`n")) {
+        $l = $linea.Trim("`r").Trim($blancosIni)
         if (-not $l -or $l.StartsWith(';')) { continue }
         if ($l -match '^\[(.+)\]$') { $seccion = $Matches[1]; $ini[$seccion] = Nueva-Tabla; continue }
-        if ($seccion -and $l -match '^([^=]+)=(.*)$') { $ini[$seccion][$Matches[1].Trim()] = $Matches[2].Trim() }
+        if ($seccion -and $l -match '^([^=]+)=(.*)$') { $ini[$seccion][$Matches[1].Trim($blancosIni)] = $Matches[2].Trim($blancosIni) }
     }
     $ini
 }
@@ -137,11 +145,130 @@ function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
     $pedido
 }
 
+# Reglas de aceptación del atajo (Anthropic.Texto y OpenAI.Texto de lib\proveedores.ahk, con MotivoHttp,
+# DetalleDelProveedor y PrimeraLinea): solo se guarda, y solo pasa a la segunda pasada, el texto de una respuesta que el
+# atajo pegaría. Si no, Texto queda en $null y Motivo es el aviso del atajo.
+# Json.Load de AutoHotkey lee null como "": Campo devuelve "" para un null y para un campo que falta, como Map.Get.
+function Es-Objeto($v) { $v -is [Management.Automation.PSCustomObject] }
+function Tiene($o, [string]$n) { (Es-Objeto $o) -and $null -ne $o.PSObject.Properties[$n] }
+function Campo($o, [string]$n) {
+    if (-not (Tiene $o $n) -or $null -eq $o.$n) { return '' }
+    , $o.$n
+}
+
+function Primera-Linea([string]$s) {
+    $t = $s.Trim([char[]]" `t`r`n")
+    $i = $t.IndexOfAny([char[]]"`r`n")
+    if ($i -ge 0) { $t = $t.Substring(0, $i) }
+    $t.Trim([char[]]" `t")
+}
+
+function Detalle-DelProveedor($mensaje) {
+    if (-not ($mensaje -is [string]) -or $mensaje.Trim([char[]]" `t`r`n") -eq '') { return '' }
+    $linea = Primera-Linea $mensaje
+    if ($linea.Length -gt 160) { $linea = $linea.Substring(0, 159).TrimEnd([char[]]" `t") + [char]0x2026 }
+    $linea
+}
+
+function Motivo-Http([int]$estado) {
+    if ($estado -eq 400) { return 'La API rechazó el pedido (400)' }
+    if ($estado -eq 401) { return 'Clave de API inválida (401)' }
+    if ($estado -eq 403) { return 'La clave no tiene permiso (403)' }
+    if ($estado -ge 300 -and $estado -lt 400) { return "La API respondió con una redirección ($estado), que no se sigue" }
+    if ($estado -eq 429) { return 'Límite de uso alcanzado (429); probá en un rato' }
+    if ($estado -eq 529) { return 'La API está sobrecargada (529); probá en un rato' }
+    if ($estado -ge 500) { return "Error de la API ($estado)" }
+    "Error HTTP $estado"
+}
+
+function Mal-Formada([string]$proveedor, [string]$motivo) { "La respuesta de $proveedor llegó mal formada ($motivo); el texto quedó como estaba." }
+
+# El aviso de una respuesta que no es 200, como el del atajo: con 401 y 403 no lleva el mensaje del proveedor, que puede
+# citar parte de la clave. $cuerpo es el texto de la respuesta, si llegó.
+function Motivo-DeEstado([hashtable]$cfg, [int]$estado, [string]$cuerpo) {
+    $respuesta = $null
+    if ($cuerpo) { try { $respuesta = $cuerpo | ConvertFrom-Json } catch { } }
+    $fallaApi = Campo $respuesta 'error'
+    $rechazada = $estado -eq 401 -or $estado -eq 403
+    if ($cfg.provider -eq 'openai') {
+        if ($estado -eq 429) {
+            $codigos = 'credit_balance_exhausted', 'project_spend_limit_exceeded', 'organization_spend_limit_exceeded', 'organization_usage_limit_exceeded'
+            if ((Campo $fallaApi 'type') -ceq 'insufficient_quota' -or $codigos -ccontains (Campo $fallaApi 'code')) {
+                return 'OpenAI: la clave no tiene crédito o llegó a su límite de gasto (429). Cargalo o subí el límite en platform.openai.com.'
+            }
+            return 'OpenAI pide esperar un momento: límite de pedidos por minuto (429); probá en un rato.'
+        }
+        $detalle = if ($rechazada) { '' } else { Detalle-DelProveedor (Campo $fallaApi 'message') }
+        return "OpenAI: $(Motivo-Http $estado)$(if ($detalle) { ": $detalle" })"
+    }
+    $detalle = if ((Es-Objeto $fallaApi) -and -not $rechazada) { Detalle-DelProveedor (Campo $fallaApi 'message') } else { '' }
+    "$(Motivo-Http $estado)$(if ($detalle) { ": $detalle" })"
+}
+
+# Devuelve el texto que el atajo pegaría y '', o $null y el motivo.
+function Aceptar-Anthropic($r) {
+    switch -CaseSensitive (Campo $r 'stop_reason') {
+        'refusal' { return $null, 'Claude no procesó el texto (refusal); quedó como estaba.' }
+        'max_tokens' { return $null, 'La respuesta quedó cortada por max_tokens; el texto quedó como estaba.' }
+        'model_context_window_exceeded' { return $null, 'La respuesta quedó cortada por la ventana de contexto del modelo (model_context_window_exceeded); el texto quedó como estaba.' }
+    }
+    $contenido = Campo $r 'content'
+    if (-not ($contenido -is [array])) { return $null, (Mal-Formada 'Anthropic' 'content no es una lista') }
+    $texto = ''
+    foreach ($bloque in $contenido) {
+        if ((Es-Objeto $bloque) -and "$(Campo $bloque 'type')" -eq 'text') {
+            if (-not (Tiene $bloque 'text') -or -not ((Campo $bloque 'text') -is [string])) { return $null, (Mal-Formada 'Anthropic' 'un bloque text sin texto') }
+            $texto += Campo $bloque 'text'
+        }
+    }
+    if ($texto.Trim([char[]]" `t`r`n") -eq '') { return $null, 'La respuesta llegó vacía; el texto quedó como estaba.' }
+    $texto, ''
+}
+
+# Solo una respuesta con status completed. El texto son las partes output_text de los mensajes de la respuesta final
+# (phase final_answer o sin phase).
+function Aceptar-OpenAI($r) {
+    $status = "$(Campo $r 'status')"
+    if ($status -eq 'incomplete') {
+        $motivo = "$(Campo (Campo $r 'incomplete_details') 'reason')"
+        return $null, "La respuesta quedó incompleta$(if ($motivo) { " ($motivo)" }); el texto quedó como estaba."
+    }
+    if ($status -ne 'completed') {
+        $detalle = Detalle-DelProveedor (Campo (Campo $r 'error') 'message')
+        return $null, "OpenAI no completó la respuesta (status $status$(if ($detalle) { ": $detalle" })); el texto quedó como estaba."
+    }
+    $salida = Campo $r 'output'
+    if (-not ($salida -is [array])) { return $null, (Mal-Formada 'OpenAI' 'output no es una lista') }
+    $texto = ''; $rechazo = $false; $malFormada = ''
+    foreach ($item in $salida) {
+        $fase = Campo $item 'phase'
+        if (-not ((Es-Objeto $item) -and "$(Campo $item 'type')" -eq 'message' -and $fase -is [string] -and ($fase -ceq '' -or $fase -ceq 'final_answer'))) { continue }
+        $contenido = Campo $item 'content'
+        if (-not ($contenido -is [array])) { $malFormada = 'un mensaje cuyo content no es una lista'; continue }
+        foreach ($parte in $contenido) {
+            if (-not (Es-Objeto $parte)) { continue }
+            $tipo = Campo $parte 'type'
+            if ($tipo -ceq 'output_text') {
+                $t = Campo $parte 'text'
+                if ($t -is [string] -and $t -ne '') { $texto += $t } else { $malFormada = 'una parte output_text sin texto' }
+            } elseif ($tipo -ceq 'refusal') { $rechazo = $true }
+        }
+    }
+    if ($rechazo) { return $null, 'OpenAI no procesó el texto (refusal); quedó como estaba.' }
+    if ($malFormada) { return $null, (Mal-Formada 'OpenAI' $malFormada) }
+    if ($texto.Trim([char[]]" `t`r`n") -eq '') { return $null, 'La respuesta llegó vacía; el texto quedó como estaba.' }
+    $texto, ''
+}
+
 function Leer-Respuesta([hashtable]$cfg, $r) {
+    # Una respuesta que no es un objeto JSON se lee como uno vacío, como en Pedir.
+    if (-not (Es-Objeto $r)) { $r = [pscustomobject]@{} }
     switch ($cfg.provider) {
         'anthropic' {
+            $texto, $motivo = Aceptar-Anthropic $r
             [pscustomobject]@{
-                Texto     = (($r.content | Where-Object type -eq 'text').text -join '')
+                Texto     = $texto
+                Motivo    = $motivo
                 Stop      = $r.stop_reason
                 CacheLee  = $r.usage.cache_read_input_tokens
                 CacheGrab = $r.usage.cache_creation_input_tokens
@@ -150,26 +277,12 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
             }
         }
         'openai' {
-            # Partes de los items message de la respuesta final: phase final_answer o sin phase (falta, null o vacía).
-            # Un mensaje final cuyo content no es una lista (un string, null o falta) o una parte output_text sin texto
-            # (falta, null, vacía o no es un string) dejan la respuesta mal formada: no se guarda texto.
-            $contenidoMalo = $false
-            $partes = @(foreach ($item in @($r.output)) {
-                    $fase = $item.phase
-                    if ($item.type -eq 'message' -and ($null -eq $fase -or ($fase -is [string] -and ($fase -eq '' -or $fase -ceq 'final_answer')))) {
-                        if ($item.content -is [array]) { $item.content } else { $contenidoMalo = $true }
-                    }
-                })
-            $textos = @($partes | Where-Object type -eq 'output_text')
-            $textoMalo = @($textos | Where-Object { -not ($_.text -is [string] -and $_.text -ne '') }).Count -gt 0
-            $malFormada = $contenidoMalo -or $textoMalo
+            $texto, $motivo = Aceptar-OpenAI $r
             $stop = $r.status
             if ($r.status -eq 'incomplete') { $stop = "incomplete ($($r.incomplete_details.reason))" }
-            if (@($partes | Where-Object type -eq 'refusal').Count) { $stop = "$stop, refusal" }
-            if ($contenidoMalo) { $stop = "$stop, content que no es una lista" }
-            if ($textoMalo) { $stop = "$stop, output_text sin texto" }
             [pscustomobject]@{
-                Texto     = $(if ($malFormada) { '' } else { $textos.text -join '' })
+                Texto     = $texto
+                Motivo    = $motivo
                 Stop      = $stop
                 CacheLee  = $r.usage.input_tokens_details.cached_tokens
                 CacheGrab = $null
@@ -178,6 +291,20 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
             }
         }
     }
+}
+
+# El motivo de un envío que no trajo una respuesta 2xx. Invoke-RestMethod no sigue redirecciones (-MaximumRedirection
+# 0): Windows PowerShell reenviaría x-api-key al host que nombra la redirección. Windows PowerShell avisa la redirección
+# con el error MaximumRedirectExceeded, sin el estado; PowerShell 7, con un error que trae la respuesta 3xx. Un error
+# HTTP trae el cuerpo del proveedor en ErrorDetails: el motivo es el del atajo.
+function Motivo-DeFalla([hashtable]$cfg, $falla) {
+    if ($falla.FullyQualifiedErrorId -like 'MaximumRedirectExceeded,*') { return 'La API respondió con una redirección, que no se sigue.' }
+    $estado = 0
+    $respuestaHttp = $falla.Exception.Response
+    if ($null -ne $respuestaHttp -and $null -ne $respuestaHttp.StatusCode) { $estado = [int]$respuestaHttp.StatusCode }
+    if ($estado -eq 0) { return "No se pudo conectar con la API: $(Primera-Linea $falla.Exception.Message)" }
+    $cuerpo = if ($falla.ErrorDetails) { $falla.ErrorDetails.Message } else { '' }
+    Motivo-DeEstado $cfg $estado $cuerpo
 }
 
 function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
@@ -190,8 +317,14 @@ function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
         throw "La clave es de $($nombresProveedor[$deClave]) y la configuración dice provider=$($cfg.provider) ($($nombresProveedor[$cfg.provider])); no se envió nada."
     }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
-    $r = Invoke-RestMethod -Method Post -Uri $pedido.Uri -Headers $pedido.Encabezados `
-        -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec $pedido.TimeoutSec
+    $falla = $null
+    try {
+        $r = Invoke-RestMethod -Method Post -Uri $pedido.Uri -Headers $pedido.Encabezados -MaximumRedirection 0 -ErrorAction Stop `
+            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec $pedido.TimeoutSec
+    } catch { $falla = $_ }
+    # Se lanza fuera del catch y solo con el motivo: el error de Invoke-RestMethod, que imprimiría el cuerpo del
+    # proveedor, no llega a la consola.
+    if ($falla) { throw (Motivo-DeFalla $cfg $falla) }
     $reloj.Stop()
     $respuesta = Leer-Respuesta $cfg $r
     $respuesta | Add-Member Ms $reloj.ElapsedMilliseconds
@@ -208,16 +341,33 @@ $resumen = foreach ($nombre in $ini.Keys | Where-Object { $_ -ne 'general' }) {
     $salidas = Join-Path $PSScriptRoot "salidas\$prompt"
     New-Item -ItemType Directory -Force $salidas | Out-Null
     foreach ($caso in Get-ChildItem $carpetaCasos -Filter *.txt) {
+        # Lo que guardó una corrida anterior para este caso se borra antes: si la respuesta no se acepta, no queda un
+        # archivo que parezca suyo.
+        $archivo = Join-Path $salidas $caso.Name
+        $archivo2 = Join-Path $salidas ($caso.BaseName + '.2.txt')
+        Remove-Item -LiteralPath $archivo, $archivo2 -ErrorAction SilentlyContinue
         $r = Invocar $cfg $sistema (Get-Content $caso.FullName -Raw -Encoding utf8)
-        Set-Content (Join-Path $salidas $caso.Name) $r.Texto -Encoding utf8 -NoNewline
+        if ($null -ne $r.Texto) { Set-Content $archivo $r.Texto -Encoding utf8 -NoNewline }
         $fila = [ordered]@{ Prompt = $prompt; Caso = $caso.BaseName; Modelo = $cfg.model; Effort = $cfg.effort; Thinking = $cfg.thinking
             Stop = $r.Stop; Ms = $r.Ms; CacheLee = $r.CacheLee; CacheGrab = $r.CacheGrab; Entrada = $r.Entrada; Salida = $r.Salida }
-        if ($SegundaPasada) {
+        if ($SegundaPasada) { $fila.IgualEn2da = $null; $fila.Motivo2 = '' }
+        $fila.Motivo = $r.Motivo
+        # La segunda pasada solo sale con un texto que el atajo habría pegado.
+        if ($SegundaPasada -and $null -ne $r.Texto) {
             $r2 = Invocar $cfg $sistema $r.Texto
-            Set-Content (Join-Path $salidas ($caso.BaseName + '.2.txt')) $r2.Texto -Encoding utf8 -NoNewline
-            $fila.IgualEn2da = ($r2.Texto.Trim() -ceq $r.Texto.Trim())
+            if ($null -ne $r2.Texto) {
+                Set-Content $archivo2 $r2.Texto -Encoding utf8 -NoNewline
+                $fila.IgualEn2da = ($r2.Texto.Trim() -ceq $r.Texto.Trim())
+            }
+            $fila.Motivo2 = $r2.Motivo
         }
         [pscustomobject]$fila
     }
 }
-$resumen | Format-Table -AutoSize | Out-String -Width 250
+# Format-Table descarta las columnas que no entran en el ancho de la consola: el motivo de cada fila sin guardar va
+# debajo de la tabla, en una línea propia.
+$resumen | Select-Object -Property * -ExcludeProperty Motivo, Motivo2 | Format-Table -AutoSize | Out-String -Width 250
+foreach ($fila in $resumen) {
+    if ($fila.Motivo) { "No se guardó $($fila.Prompt)\$($fila.Caso): $($fila.Motivo)" }
+    if ($SegundaPasada -and $fila.Motivo2) { "No se guardó la segunda pasada de $($fila.Prompt)\$($fila.Caso): $($fila.Motivo2)" }
+}

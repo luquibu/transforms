@@ -167,4 +167,9 @@ Utf8Text(arr) {
     return n > 0 ? StrGet(NumGet(ComObjValue(arr), 8 + A_PtrSize, "Ptr"), n, "UTF-8") : ""
 }
 
-PrimeraLinea(s) => Trim(StrSplit(Trim(s, " `t`r`n"), "`n")[1], " `t`r")
+; La línea termina en el primer retorno de carro o salto de línea: un mensaje "uno`rdos" también es de dos líneas.
+PrimeraLinea(s) {
+    s := Trim(s, " `t`r`n")
+    fin := RegExMatch(s, "[`r`n]")
+    return Trim(fin ? SubStr(s, 1, fin - 1) : s, " `t")
+}
