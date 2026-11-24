@@ -16,8 +16,9 @@ class Transporte {
 ; configuración le falta una clave obligatoria o tiene un valor que el pedido no admite.
 ArmarPedido(cfg, clave, texto) {
     proveedor := ProveedorConfigurado(cfg)
-    ; Una clave pegada por error como valor de model o de effort viajaría en el cuerpo, al proveedor configurado: no se
-    ; arma el pedido. Es la única excepción a que un valor no vacío de esas dos opciones pase como está.
+    ; Una clave pegada por error como valor de model o de effort, sola, después de un espacio o pegada al valor que
+    ; había, viajaría en el cuerpo, al proveedor configurado: si alguna de las dos reglas de EnmascararClaves encuentra
+    ; una, no se arma el pedido. Es la única excepción a que un valor no vacío de esas dos opciones pase como está.
     for opcion in ["model", "effort"]
         if cfg.Has(opcion) && EnmascararClaves(cfg[opcion]) !== cfg[opcion]
             throw Error("Valor no válido en la configuración: " opcion "=" EnmascararClaves(cfg[opcion])

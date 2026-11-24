@@ -499,6 +499,10 @@ function Limpiar-Log() { Remove-Item (Join-Path $prueba 'envios.log') -ErrorActi
 $script:textoAtajo = 'texto de prueba del atajo'
 # Un valor inventado con forma de clave de OpenAI, para las pruebas del enmascarado: no es una clave de nadie.
 $claveInventada = 'sk-proj-ValorInventadoParaLaPrueba0123'
+# Valores inventados con la forma completa de una clave de cada proveedor (más de 40 caracteres, con dígitos y
+# mayúsculas), para una clave pegada sin separación detrás de otro valor: no son claves de nadie.
+$claveLargaO = 'sk-proj-InventadaParaLaPrueba0123456789AbCdEfGhIjKl'
+$claveLargaA = 'sk-ant-api03-InventadaParaLaPrueba0123456789AbCdEf'
 $script:control = 'valor de control del portapapeles'
 $script:reintentos = 0
 
@@ -1723,6 +1727,10 @@ try {
         $p = Pedido-SinRed 'pulir' "línea uno`r`nlínea dos"
         Igual 0 $p.Codigo "código ($($p.Errores))"
         Igual "línea uno`nlínea dos" (($p.Cuerpo | ConvertFrom-Json).messages[0].content) 'texto del pedido'
+        # Solo CRLF pasa a LF: un retorno de carro suelto queda, como en el atajo.
+        $p = Pedido-SinRed 'pulir' "uno`rdos`r`ntres"
+        Igual 0 $p.Codigo "código con un retorno de carro suelto ($($p.Errores))"
+        Igual "uno`rdos`ntres" (($p.Cuerpo | ConvertFrom-Json).messages[0].content) 'texto del pedido con un retorno de carro suelto'
     }
 
     # Dos claves pegadas sin separación: cada comienzo que nombra el tipo de clave va como segunda clave y, cuando la
@@ -2153,22 +2161,37 @@ try {
     # Una clave pegada por error como valor de model o de effort viajaría en el cuerpo del pedido, al proveedor
     # configurado: no se envía nada, ni desde el atajo ni desde probar.ps1, y el aviso la nombra enmascarada. La entrada
     # sin red escribe el mismo motivo y ningún pedido.
+    # La clave puede ser todo el valor, ir después de un espacio o estar pegada sin separación al valor que había
+    # (claude-sonnet-5-5 o medium seguidos de la clave). Un nombre de modelo afinado, con letras, dígitos y mayúsculas,
+    # no es una clave y se manda.
     Prueba 'atajo, sin red y probar.ps1: una clave como valor de model o effort no se envía y se avisa enmascarada' {
+        $casos = @(
+            @('model', $claveInventada, 'sk-***'), @('effort', $claveInventada, 'sk-***'),
+            @('model', "claude-x $claveInventada", 'claude-x sk-***'),
+            @('model', "claude-sonnet-5-5$claveLargaO", 'claude-sonnet-5-5sk-***'), @('effort', "medium$claveLargaO", 'mediumsk-***'),
+            @('model', "claude-sonnet-5-5$claveLargaA", 'claude-sonnet-5-5sk-***'), @('effort', "medium$claveLargaA", 'mediumsk-***'))
         try {
+            $afinado = 'ft:gpt-6-luna:team:helpdesk-triage-classifier-v2:AbCd1234'
+            Escribir-LocalDelCheckout "[general]`r`nprovider=openai`r`nmodel=$afinado`r`n"
+            $sinRed = Pedido-SinRed 'pulir'
+            Igual 0 $sinRed.Codigo "código de la entrada sin red con un modelo afinado ($($sinRed.Errores))"
+            Igual $afinado (($sinRed.Cuerpo | ConvertFrom-Json).model) 'modelo afinado en el pedido'
             foreach ($provider in 'anthropic', 'openai') {
-                foreach ($opcion in 'model', 'effort') {
-                    $que = "$opcion con provider=$provider"
-                    $esperado = "Valor no válido en la configuración: $opcion=sk-*** (parece una clave de API, que no se manda); no se envió nada."
-                    Escribir-LocalDelCheckout "[general]`r`nprovider=$provider`r`n$opcion=$claveInventada`r`n"
+                foreach ($caso in $casos) {
+                    $opcion = $caso[0]
+                    $que = "$opcion=$($caso[2]) con provider=$provider"
+                    $esperado = "Valor no válido en la configuración: $opcion=$($caso[2]) (parece una clave de API, que no se manda); no se envió nada."
+                    Escribir-LocalDelCheckout "[general]`r`nprovider=$provider`r`n$opcion=$($caso[1])`r`n"
                     $sinRed = Pedido-SinRed 'pulir'
                     Igual 3 $sinRed.Codigo "código de la entrada sin red con $que"
                     Igual $esperado $sinRed.Errores.Trim() "motivo de la entrada sin red con $que"
                     Igual '' $sinRed.Salida "salida de la entrada sin red con $que"
+                    Afirmar (-not ($sinRed.Salida + $sinRed.Errores).Contains('Inventad')) "la entrada sin red muestra la clave con $que"
                     $capturasDePrueba.Clear()
                     $fallo = $null
                     try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
                     Igual 0 $capturasDePrueba.Count "envíos de probar.ps1 con $que"
-                    Afirmar ($fallo -and $fallo.Contains("$opcion=sk-*** (parece una clave de API") -and -not $fallo.Contains('Inventad')) "motivo de probar.ps1 con $($que): $fallo"
+                    Afirmar ($fallo -and $fallo.Contains("$opcion=$($caso[2]) (parece una clave de API") -and -not $fallo.Contains('Inventad')) "motivo de probar.ps1 con $($que): $fallo"
                     Limpiar-Log
                     $p = Arrancar-Transforms $envoltorio
                     try {

@@ -73,10 +73,14 @@ if (Test-Path $rutaLocal) {
 $comun = Get-Content (Join-Path $raiz 'prompts\_comun.md') -Raw -Encoding utf8
 $blancosPrompt = [char[]]" `t`r`n"
 
-# Como EnmascararClaves de lib\proveedores.ahk: sk- sin una letra ni un dígito ASCII antes, seguido de al menos 4
-# caracteres de [A-Za-z0-9_*.-], queda sk-***. Un valor de la configuración y un texto del proveedor entran así en el
-# motivo.
-function Enmascarar-Claves([string]$texto) { $texto -creplace '(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}', 'sk-***' }
+# Las dos reglas de EnmascararClaves de lib\proveedores.ahk, en el mismo orden: sk- sin una letra ni un dígito ASCII
+# antes, seguido de al menos 4 caracteres de [A-Za-z0-9_*.-]; después, sk- en cualquier lugar seguido de 37 o más
+# caracteres de [A-Za-z0-9_-] con un dígito y una mayúscula (una clave pegada a lo que va antes). Las dos quedan sk-***.
+# Un valor de la configuración y un texto del proveedor entran así en el motivo.
+function Enmascarar-Claves([string]$texto) {
+    $texto = $texto -creplace '(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}', 'sk-***'
+    $texto -creplace 'sk-(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{37,}', 'sk-***'
+}
 
 function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
     if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }

@@ -211,10 +211,18 @@ DetalleDelProveedor(mensaje) {
     return StrLen(linea) > DETALLE_MAXIMO ? RTrim(SubStr(linea, 1, DETALLE_MAXIMO - 1)) "…" : linea
 }
 
-; Cambia por sk-*** cada clave que aparezca en texto, antes de que entre en un aviso. Una clave es una tira que empieza
-; con sk-, sin una letra ni un dígito ASCII antes, y sigue con al menos 4 caracteres de [A-Za-z0-9_*.-] (el * y el .
-; son las formas en que un proveedor muestra una clave enmascarada). Una palabra como task-update no cambia.
-EnmascararClaves(texto) => RegExReplace(texto, "(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}", "sk-***")
+; Cambia por sk-*** cada clave que aparezca en texto, antes de que entre en un aviso, con dos reglas, en este orden:
+; - una tira que empieza con sk-, sin una letra ni un dígito ASCII antes, y sigue con al menos 4 caracteres de
+;   [A-Za-z0-9_*.-] (el * y el . son las formas en que un proveedor muestra una clave enmascarada). Una palabra como
+;   task-update no cambia;
+; - una clave pegada a lo que va antes, en cualquier lugar del texto: sk- seguido de 37 o más caracteres de
+;   [A-Za-z0-9_-] entre los que hay un dígito y una mayúscula. Toda clave de los dos proveedores es más larga y tiene
+;   los dos; un nombre de modelo afinado como ft:gpt-6-luna:team:helpdesk-triage-classifier-v2:AbCd1234 no la cumple.
+;   Agentic Manager usa esta misma regla para el mismo caso.
+EnmascararClaves(texto) {
+    texto := RegExReplace(texto, "(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}", "sk-***")
+    return RegExReplace(texto, "sk-(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{37,}", "sk-***")
+}
 
 ; Con una clave rechazada (401) o sin permiso (403) el aviso no lleva el mensaje del proveedor, que puede citar parte de
 ; la clave: queda solo el motivo de MotivoHttp.
