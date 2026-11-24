@@ -118,7 +118,14 @@ $nombresProveedor = @{ anthropic = 'Anthropic'; openai = 'OpenAI' }
 # Devuelve @{Uri; Encabezados; Cuerpo; TimeoutSec}, o lanza un error si a la configuración le falta una clave
 # obligatoria o tiene un valor que el pedido no admite.
 function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
-    $pedido = switch (Valor-De $cfg 'provider' @('anthropic', 'openai')) {
+    $proveedor = Valor-De $cfg 'provider' @('anthropic', 'openai')
+    # Como ArmarPedido de lib\pedido.ahk: una clave pegada como valor de model o de effort no se manda.
+    foreach ($opcion in 'model', 'effort') {
+        if ($cfg.ContainsKey($opcion) -and (Enmascarar-Claves $cfg[$opcion]) -cne $cfg[$opcion]) {
+            throw "Valor no válido en la configuración: $opcion=$(Enmascarar-Claves $cfg[$opcion]) (parece una clave de API, que no se manda)."
+        }
+    }
+    $pedido = switch ($proveedor) {
         'anthropic' {
             $thinking = Valor-De $cfg 'thinking' @('auto', 'adaptive', 'between_tools', 'disabled')
             $fallbacks = Valor-De $cfg 'fallbacks' @('default', 'off')

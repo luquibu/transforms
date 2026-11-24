@@ -270,7 +270,7 @@ function Limpiar-Registro($reg) {
         if ($proc -and (Inicio-DeProceso $proc) -ceq [string]$p.inicio -and $proc.Path -and $proc.Path -eq $p.ruta) {
             Stop-Process -Id $p.id -Force
             $proc.WaitForExit(5000) | Out-Null
-            $quitado.Add("el proceso de AutoHotkey $($p.id)")
+            $quitado.Add("el proceso $($p.id) ($([IO.Path]::GetFileName([string]$p.ruta)))")
         }
     }
     if ($reg.entorno) {
@@ -760,7 +760,7 @@ try {
             Igual 'salida propia' ([IO.File]::ReadAllText((Join-Path $sal1 'propia.txt'))) 'salida repuesta'
             Afirmar (-not (Test-Path $guard1) -and -not (Test-Path (Join-Path $sal1 $marcaCorrida))) 'quedó la carpeta movida o la marca'
             Afirmar ((Test-Path (Join-Path $sal2 'nueva.txt')) -and (Test-Path $guard2)) 'Reponer-Salidas tocó una carpeta sin la marca de su corrida'
-            foreach ($q in $subs[0], $dirs['t1'], $local1, $sal1, "AutoHotkey $($procesosPrueba[0].Id)") {
+            foreach ($q in $subs[0], $dirs['t1'], $local1, $sal1, "el proceso $($procesosPrueba[0].Id) ($([IO.Path]::GetFileName($ahk)))") {
                 Afirmar (@($res.Quitado | Where-Object { $_.Contains($q) }).Count) "no se informó que se quitó $q (quitado: $($res.Quitado -join ' / '))"
             }
             foreach ($d in $subs[1], $subs[2], $dirs['t2'], $local2, $sal2) {
@@ -1703,17 +1703,26 @@ try {
     # como sk-***, igual que el aviso del atajo.
     Prueba 'sin red y probar.ps1: un valor de la configuración con forma de clave entra enmascarado en el motivo' {
         try {
-            Escribir-LocalDelCheckout "[general]`r`nprovider=$claveInventada`r`n"
-            $sinRed = Pedido-SinRed 'pulir'
-            Igual 3 $sinRed.Codigo 'código de la entrada sin red'
-            Afirmar ($sinRed.Errores.Contains('provider=sk-*** (se admite anthropic, openai)')) "la entrada sin red no enmascara el valor: $($sinRed.Errores)"
-            Afirmar (-not ($sinRed.Salida + $sinRed.Errores).Contains('Inventad')) 'la entrada sin red muestra la clave'
-            $capturasDePrueba.Clear()
-            $fallo = $null
-            try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
-            Igual 0 $capturasDePrueba.Count 'envíos de probar.ps1'
-            Afirmar ($fallo -and $fallo.Contains('provider=sk-***') -and -not $fallo.Contains('Inventad')) "probar.ps1 no enmascara el valor: $fallo"
+            foreach ($opcion in 'provider', 'max_tokens') {
+                Escribir-LocalDelCheckout "[general]`r`n$opcion=$claveInventada`r`n"
+                $sinRed = Pedido-SinRed 'pulir'
+                Igual 3 $sinRed.Codigo "código de la entrada sin red con $opcion"
+                Afirmar ($sinRed.Errores.Contains("Valor no válido en la configuración: $opcion=sk-*** (se admite ")) "la entrada sin red no enmascara $($opcion): $($sinRed.Errores)"
+                Afirmar (-not ($sinRed.Salida + $sinRed.Errores).Contains('Inventad')) "la entrada sin red muestra la clave de $opcion"
+                $capturasDePrueba.Clear()
+                $fallo = $null
+                try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                Igual 0 $capturasDePrueba.Count "envíos de probar.ps1 con $opcion"
+                Afirmar ($fallo -and $fallo.Contains("$opcion=sk-***") -and -not $fallo.Contains('Inventad')) "probar.ps1 no enmascara $($opcion): $fallo"
+            }
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # La entrada sin red da a la selección simulada lo mismo que el atajo a la suya: los CRLF pasan a LF.
+    Prueba 'sin red: un texto con CRLF va en el pedido con LF, como lo manda el atajo' {
+        $p = Pedido-SinRed 'pulir' "línea uno`r`nlínea dos"
+        Igual 0 $p.Codigo "código ($($p.Errores))"
+        Igual "línea uno`nlínea dos" (($p.Cuerpo | ConvertFrom-Json).messages[0].content) 'texto del pedido'
     }
 
     # Dos claves pegadas sin separación: cada comienzo que nombra el tipo de clave va como segunda clave y, cuando la
@@ -1975,41 +1984,78 @@ try {
         } finally { Cerrar-Transforms $p }
     }
 
+    # La consola de las pruebas: conhost con un PowerShell que escribe el archivo Marca si recibe Ctrl+C sin selección
+    # (medido el 2026-11-24: con la selección, Ctrl+C copia y no lo corta) y que termina solo, sin escribirlo, si
+    # termina esta corrida. Los dos procesos quedan en el registro de la corrida. Devuelve Titulo, Marca y Procesos
+    # (primero conhost, después su PowerShell).
+    function Abrir-Consola() {
+        $dir = Join-Path $temporal ('consola-' + (Aleatorio))
+        New-Item -ItemType Directory $dir | Out-Null
+        $guion = Join-Path $dir 'consola.ps1'
+        $c = [pscustomobject]@{ Titulo = 'consola de prueba de transforms ' + (Aleatorio); Marca = (Join-Path $dir 'recibio-ctrl-c')
+            Procesos = (New-Object Collections.Generic.List[object]) }
+        [IO.File]::WriteAllText($guion, ("param([string]`$Titulo, [string]`$Marca, [string]`$Texto, [int]`$Corrida)`r`n" +
+            "`$Host.UI.RawUI.WindowTitle = `$Titulo`r`nWrite-Host `$Texto`r`n`$sinCorrida = `$false`r`n" +
+            "try { while (`$true) { if (-not (Get-Process -Id `$Corrida -ErrorAction SilentlyContinue)) { `$sinCorrida = `$true; break }; Start-Sleep -Milliseconds 200 } }`r`n" +
+            "finally { if (-not `$sinCorrida) { [IO.File]::WriteAllText(`$Marca, 'Ctrl+C') } }`r`n"), (New-Object Text.UTF8Encoding $true))
+        $conhost = Start-Process conhost.exe -ArgumentList (Argumentos @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guion, '-Titulo', $c.Titulo, '-Marca', $c.Marca, '-Texto', $textoAtajo, '-Corrida', [string]$PID)) -PassThru
+        $c.Procesos.Add($conhost); Anotar-Proceso $conhost
+        $limite = (Get-Date).AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 200
+            $hijo = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($conhost.Id) AND Name='powershell.exe'" | Select-Object -First 1
+        } while (-not $hijo -and (Get-Date) -lt $limite)
+        Afirmar $hijo 'la consola de prueba no arrancó su PowerShell'
+        $ps = Get-Process -Id $hijo.ProcessId
+        $c.Procesos.Add($ps); Anotar-Proceso $ps
+        $c
+    }
+
+    # Primero el PowerShell y después su conhost.
+    function Cerrar-Consola($c) { if ($c) { for ($i = $c.Procesos.Count - 1; $i -ge 0; $i--) { Parar $c.Procesos[$i] } } }
+
     # En una consola la segunda copia sería un Ctrl+C con la selección ya copiada, que corta lo que corre: transforms
-    # no la manda, no pega y deja el resultado en el portapapeles. La consola corre un PowerShell que escribe un archivo
-    # si recibe Ctrl+C sin selección (medido el 2026-11-24: con la selección, Ctrl+C copia y no lo corta). La prueba
-    # abre la consola, la anota en el registro de la corrida (conhost y su PowerShell) y la cierra.
+    # no la manda, no pega y deja el resultado en el portapapeles.
     Prueba 'atajo: en una consola no vuelve a copiar ni pega y deja el resultado en el portapapeles' {
-        $dirConsola = Join-Path $temporal ('consola-' + (Aleatorio))
-        New-Item -ItemType Directory $dirConsola | Out-Null
-        $guion = Join-Path $dirConsola 'consola.ps1'
-        $marcaCtrlC = Join-Path $dirConsola 'recibio-ctrl-c'
-        [IO.File]::WriteAllText($guion, "param([string]`$Titulo, [string]`$Marca, [string]`$Texto)`r`n`$Host.UI.RawUI.WindowTitle = `$Titulo`r`nWrite-Host `$Texto`r`ntry { while (`$true) { Start-Sleep -Milliseconds 200 } }`r`nfinally { [IO.File]::WriteAllText(`$Marca, 'Ctrl+C') }`r`n", (New-Object Text.UTF8Encoding $true))
-        $titulo = 'consola de prueba de transforms ' + (Aleatorio)
-        $consolas = New-Object Collections.Generic.List[object]
+        $consola = $null
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
-            $conhost = Start-Process conhost.exe -ArgumentList (Argumentos @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guion, '-Titulo', $titulo, '-Marca', $marcaCtrlC, '-Texto', $textoAtajo)) -PassThru
-            $consolas.Add($conhost); Anotar-Proceso $conhost
-            $limite = (Get-Date).AddSeconds(10)
-            do {
-                Start-Sleep -Milliseconds 200
-                $hijo = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($conhost.Id) AND Name='powershell.exe'" | Select-Object -First 1
-            } while (-not $hijo -and (Get-Date) -lt $limite)
-            Afirmar $hijo 'la consola de prueba no arrancó su PowerShell'
-            $ps = Get-Process -Id $hijo.ProcessId
-            $consolas.Add($ps); Anotar-Proceso $ps
+            $consola = Abrir-Consola
+            $marcaCtrlC = $consola.Marca
             Poner-Respuesta 200 (Respuesta-Anthropic)
-            $res = Disparar $p '^!e' 'consola' 3000 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA'; tituloConsola = $titulo }
+            $res = Disparar $p '^!e' 'consola' 3000 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA'; tituloConsola = $consola.Titulo }
             Igual 1 (@(Envios).Count) "envíos desde la consola (avisos: $($res.avisos -join ' / '))"
             Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado, sin los blancos de los bordes de la selección'
             Afirmar-Aviso $res 'No se pega en una consola: el resultado quedó en el portapapeles.' 'consola'
             Start-Sleep -Milliseconds 500
             Afirmar (-not (Test-Path $marcaCtrlC)) 'la consola recibió un Ctrl+C sin selección: transforms volvió a copiar en ella'
         } finally {
-            # Primero el PowerShell y después su conhost.
-            for ($i = $consolas.Count - 1; $i -ge 0; $i--) { Parar $consolas[$i] }
+            Cerrar-Consola $consola
+            Cerrar-Transforms $p
+        }
+    }
+
+    # Vaciar el portapapeles para la segunda copia puede esperar hasta un segundo si otro programa lo tiene tomado: si
+    # en ese tiempo la persona va a una consola, el Ctrl+C de la segunda copia no puede ir ahí. El conductor toma el
+    # portapapeles cuando la respuesta está lista (demora de 800 ms), activa la consola 1000 ms después, cuando
+    # transforms ya está esperando para vaciarlo, y lo suelta 150 ms más tarde, antes del segundo de espera.
+    Prueba 'atajo: si vas a una consola mientras transforms espera el portapapeles para la segunda copia, no le manda Ctrl+C' {
+        $consola = $null
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            $consola = Abrir-Consola
+            Poner-Respuesta 200 (Respuesta-Anthropic) 0 800
+            $res = Disparar $p '^!e' 'consolaEnSegundaCopia' 2500 '' @{ portapapelesEsperado = 'RESULTADO DE PRUEBA'; tituloConsola = $consola.Titulo; activarMs = 1000 }
+            Igual 1 $res.consolaActiva 'la consola llegó a estar activa'
+            Start-Sleep -Milliseconds 500
+            Afirmar (-not (Test-Path $consola.Marca)) 'la consola recibió el Ctrl+C de la segunda copia'
+            Igual $textoAtajo $res.textoFinal 'texto de la ventana de la selección'
+            Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado'
+            Afirmar-Aviso $res 'Cambiaste de ventana: el resultado quedó en el portapapeles.' 'consola durante la segunda copia'
+        } finally {
+            Cerrar-Consola $consola
             Cerrar-Transforms $p
         }
     }
@@ -2085,18 +2131,57 @@ try {
     # Esc que transforms atiende entre dos consultas de Pedir cancela, aunque en la consulta siguiente llegue una
     # respuesta que es un error del proveedor (cortada por max_tokens). El transporte deja la respuesta lista recién
     # cuando Cancelado está en true.
-    Prueba 'atajo: Esc antes de una respuesta cortada por max_tokens avisa que se canceló' {
+    Prueba 'atajo: Esc antes de una respuesta que es un error del proveedor avisa que se canceló' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
         try {
-            Poner-Respuesta 200 (Respuesta-Anthropic 'cortado' 'max_tokens') 0 0 1
-            $res = Disparar $p '^!e' 'esc' 4000 '' @{ escPropio = 1 }
-            Igual 1 (@(Envios).Count) 'envíos'
-            Afirmar-SinCambios $res 'Esc antes de max_tokens'
-            Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc antes de max_tokens'
-            Afirmar (-not @($res.avisos | Where-Object { $_.Contains('max_tokens') }).Count) "apareció el aviso de max_tokens después de Esc (avisos: $($res.avisos -join ' / '))"
-            Igual 1 $res.escRecibido 'Esc en la ventana del conductor después de cancelar'
+            $errores = @(@('max_tokens', 200, (Respuesta-Anthropic 'cortado' 'max_tokens'), 'max_tokens'),
+                @('529', 529, @{ type = 'error'; error = @{ type = 'overloaded_error'; message = 'Overloaded' } }, '(529)'))
+            foreach ($c in $errores) {
+                Limpiar-Log
+                Poner-Respuesta $c[1] $c[2] 0 0 1
+                $res = Disparar $p '^!e' 'esc' 4000 '' @{ escPropio = 1 }
+                Igual 1 (@(Envios).Count) "envíos con $($c[0])"
+                Afirmar-SinCambios $res "Esc antes de $($c[0])"
+                Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' "Esc antes de $($c[0])"
+                Afirmar (-not @($res.avisos | Where-Object { $_.Contains($c[3]) }).Count) "apareció el aviso de $($c[0]) después de Esc (avisos: $($res.avisos -join ' / '))"
+                Igual 1 $res.escRecibido "Esc en la ventana del conductor después de cancelar con $($c[0])"
+            }
         } finally { Cerrar-Transforms $p }
+    }
+
+    # Una clave pegada por error como valor de model o de effort viajaría en el cuerpo del pedido, al proveedor
+    # configurado: no se envía nada, ni desde el atajo ni desde probar.ps1, y el aviso la nombra enmascarada. La entrada
+    # sin red escribe el mismo motivo y ningún pedido.
+    Prueba 'atajo, sin red y probar.ps1: una clave como valor de model o effort no se envía y se avisa enmascarada' {
+        try {
+            foreach ($provider in 'anthropic', 'openai') {
+                foreach ($opcion in 'model', 'effort') {
+                    $que = "$opcion con provider=$provider"
+                    $esperado = "Valor no válido en la configuración: $opcion=sk-*** (parece una clave de API, que no se manda); no se envió nada."
+                    Escribir-LocalDelCheckout "[general]`r`nprovider=$provider`r`n$opcion=$claveInventada`r`n"
+                    $sinRed = Pedido-SinRed 'pulir'
+                    Igual 3 $sinRed.Codigo "código de la entrada sin red con $que"
+                    Igual $esperado $sinRed.Errores.Trim() "motivo de la entrada sin red con $que"
+                    Igual '' $sinRed.Salida "salida de la entrada sin red con $que"
+                    $capturasDePrueba.Clear()
+                    $fallo = $null
+                    try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+                    Igual 0 $capturasDePrueba.Count "envíos de probar.ps1 con $que"
+                    Afirmar ($fallo -and $fallo.Contains("$opcion=sk-*** (parece una clave de API") -and -not $fallo.Contains('Inventad')) "motivo de probar.ps1 con $($que): $fallo"
+                    Limpiar-Log
+                    $p = Arrancar-Transforms $envoltorio
+                    try {
+                        Poner-Respuesta 200 (Respuesta-Anthropic)
+                        $res = Disparar $p '^!e' 'atajo' 1500
+                        Igual 0 (@(Envios).Count) "envíos del atajo con $que"
+                        Afirmar-SinCambios $res $que
+                        Afirmar-Aviso $res $esperado $que
+                        Afirmar (-not @($res.avisos | Where-Object { $_.Contains('Inventad') }).Count) "el aviso muestra la clave con $que"
+                    } finally { Cerrar-Transforms $p }
+                }
+            }
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
     # Una clave pegada por error como valor de una opción no se muestra: el aviso la enmascara como sk-***.

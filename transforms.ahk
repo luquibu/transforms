@@ -97,7 +97,7 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     Send("^c")
     if !ClipWait(ESPERA_COPIA_MS / 1000) || Trim(A_Clipboard, " `t`r`n") = ""
         return "No hay texto seleccionado."
-    texto := StrReplace(A_Clipboard, "`r`n", "`n")
+    texto := NormalizarSeleccion(A_Clipboard)
     ventana := WinExist("A")
 
     Cancelado := false
@@ -132,8 +132,12 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     }
     if motivo = "" && EsConsola(ventana)
         motivo := "No se pega en una consola: el resultado quedó en el portapapeles."
-    if motivo = "" && !MismaSeleccion(texto)
-        motivo := "Cambiaste la selección: el resultado quedó en el portapapeles."
+    if motivo = "" {
+        switch SegundaCopia(texto, ventana) {
+            case "ventana": motivo := "Cambiaste de ventana: el resultado quedó en el portapapeles."
+            case "distinta": motivo := "Cambiaste la selección: el resultado quedó en el portapapeles."
+        }
+    }
 
     ; Un Esc atendido hasta acá cancela; desde acá ya no se atiende, y nada interrumpe el pegado.
     Critical("On")
@@ -159,12 +163,18 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     return ""
 }
 
-; Vuelve a copiar la selección y dice si sigue siendo el texto que se mandó. Sin selección no llega nada al
-; portapapeles en ESPERA_COPIA_MS.
-MismaSeleccion(texto) {
+; Vuelve a copiar la selección. Devuelve "igual" si sigue siendo el texto que se mandó y "distinta" si no (sin
+; selección no llega nada al portapapeles en ESPERA_COPIA_MS). Devuelve "ventana", sin mandar Ctrl+C, si después de
+; vaciar el portapapeles la ventana de la selección ya no es la activa: vaciarlo puede esperar hasta un segundo si otro
+; programa lo tiene tomado, y el Ctrl+C iría a la otra ventana, que puede ser una consola.
+SegundaCopia(texto, ventana) {
     A_Clipboard := ""
+    if !WinActive(ventana)
+        return "ventana"
     Send("^c")
-    return ClipWait(ESPERA_COPIA_MS / 1000) && StrReplace(A_Clipboard, "`r`n", "`n") == texto
+    if !ClipWait(ESPERA_COPIA_MS / 1000)
+        return "distinta"
+    return NormalizarSeleccion(A_Clipboard) == texto ? "igual" : "distinta"
 }
 
 EsConsola(ventana) {

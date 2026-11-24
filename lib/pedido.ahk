@@ -16,6 +16,12 @@ class Transporte {
 ; configuración le falta una clave obligatoria o tiene un valor que el pedido no admite.
 ArmarPedido(cfg, clave, texto) {
     proveedor := ProveedorConfigurado(cfg)
+    ; Una clave pegada por error como valor de model o de effort viajaría en el cuerpo, al proveedor configurado: no se
+    ; arma el pedido. Es la única excepción a que un valor no vacío de esas dos opciones pase como está.
+    for opcion in ["model", "effort"]
+        if cfg.Has(opcion) && EnmascararClaves(cfg[opcion]) !== cfg[opcion]
+            throw Error("Valor no válido en la configuración: " opcion "=" EnmascararClaves(cfg[opcion])
+                " (parece una clave de API, que no se manda); no se envió nada.")
     pedido := proveedor.Pedido(cfg, clave, texto)
     pedido.proveedor := proveedor
     ; WinHttp toma los plazos como un entero de 32 bits en milisegundos y lee 0 como sin límite.
@@ -167,6 +173,10 @@ Utf8Text(arr) {
     n := arr.MaxIndex() + 1
     return n > 0 ? StrGet(NumGet(ComObjValue(arr), 8 + A_PtrSize, "Ptr"), n, "UTF-8") : ""
 }
+
+; El texto seleccionado tal como va en el pedido: los CRLF que trae el portapapeles pasan a LF. Lo usan el atajo y la
+; entrada sin red.
+NormalizarSeleccion(texto) => StrReplace(texto, "`r`n", "`n")
 
 ; La línea termina en el primer retorno de carro o salto de línea: un mensaje "uno`rdos" también es de dos líneas.
 PrimeraLinea(s) {

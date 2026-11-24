@@ -22,6 +22,8 @@
 ; llegó a transforms (el evento "respuesta" del log), y después esperan esperaMs.
 ;   seleccion          cambia la selección del Edit a plan["seleccion"] ([inicio, fin], en caracteres).
 ;   portapapelesTomado toma el portapapeles durante tomadoMs, como otra aplicación que lo tiene abierto.
+;   consolaEnSegundaCopia  toma el portapapeles, a los activarMs activa la consola de título plan["tituloConsola"]
+;                      (consolaActiva, 1 si llegó a estar activa) y 150 ms después suelta el portapapeles.
 ; Las demás:
 ;   escEnSegundaCopia  dispara y, cuando al Edit le llega el segundo Ctrl+C de transforms (la segunda copia de la
 ;                      selección, después de que llegó la respuesta), pulsa Esc y recién después hace la copia: deja en
@@ -137,6 +139,15 @@ Ventana() {
                 Esperar(() => false, plan["esperaMs"])
                 resultado["otraActiva"] := estado.otraActiva ? 1 : 0
                 resultado["textoOtra"] := campoOtra.Value
+            case "consolaEnSegundaCopia":
+                Esperar(() => Respuestas() > respuestasAntes, 3000)
+                DllCall("OpenClipboard", "Ptr", g.Hwnd)
+                Esperar(() => false, plan["activarMs"])
+                WinActivate(plan["tituloConsola"])
+                resultado["consolaActiva"] := WinWaitActive(plan["tituloConsola"], , 1) ? 1 : 0
+                Esperar(() => false, 150)
+                DllCall("CloseClipboard")
+                Esperar(() => false, plan["esperaMs"])
             case "portapapelesTomado":
                 Esperar(() => Respuestas() > respuestasAntes, 3000)
                 DllCall("OpenClipboard", "Ptr", g.Hwnd)

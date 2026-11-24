@@ -23,7 +23,8 @@ OnError(FallaInesperada)
 if A_Args.Length < 1 || A_Args.Length > 3
     Terminar(2, "Uso: AutoHotkey64.exe tests\pedido-sin-red.ahk <transform> [<texto>] [<carpeta>]")
 nombre := A_Args[1]
-texto := A_Args.Length >= 2 ? A_Args[2] : "Texto de prueba."
+; El texto simulado pasa por la misma normalización que la selección del atajo.
+texto := NormalizarSeleccion(A_Args.Length >= 2 ? A_Args[2] : "Texto de prueba.")
 raiz := A_Args.Length >= 3 ? RTrim(A_Args[3], "\") : RegExReplace(A_LineFile, "\\tests\\[^\\]+$")
 
 try
