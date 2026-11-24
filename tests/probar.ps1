@@ -50,8 +50,10 @@ function Leer-Ini([string]$ruta) {
     foreach ($linea in [IO.File]::ReadAllText($ruta, (New-Object Text.UTF8Encoding $false)).Split("`n")) {
         $l = $linea.Trim("`r").Trim($blancosIni)
         if (-not $l -or $l.StartsWith(';')) { continue }
-        if ($l -match '^\[(.+)\]$') { $seccion = $Matches[1]; $ini[$seccion] = Nueva-Tabla; continue }
-        if ($seccion -and $l -match '^([^=]+)=(.*)$') { $ini[$seccion][$Matches[1].Trim($blancosIni)] = $Matches[2].Trim($blancosIni) }
+        # Las expresiones de LeerIni, donde . no toma un retorno de carro y $ también va antes de uno que termina la
+        # línea: con uno suelto en el medio la línea no cuenta, y uno al final no pasa al valor.
+        if ($l -match '^\[([^\r]+)\]\r?\z') { $seccion = $Matches[1]; $ini[$seccion] = Nueva-Tabla; continue }
+        if ($seccion -and $l -match '^([^=]+)=([^\r]*)\r?\z') { $ini[$seccion][$Matches[1].Trim($blancosIni)] = $Matches[2].Trim($blancosIni) }
     }
     $ini
 }

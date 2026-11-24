@@ -179,7 +179,7 @@ function Quitar-Clave() {
 
 # --- Registro de la corrida --------------------------------------------------------------------------------------
 # Lo que la corrida crea se anota antes de crearlo; un proceso, apenas arranca. El registro se reescribe entero en cada
-# cambio (primero en un .tmp), así que nunca queda a medio escribir.
+# cambio (primero en un .tmp que después lo reemplaza), así que nunca queda a medio escribir.
 
 $script:dirRegistros = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'transforms-correr-pruebas'
 $script:procesos = New-Object System.Collections.Generic.List[object]
@@ -201,7 +201,12 @@ function Guardar-Registro() {
         })
     $tmp = "$($script:rutaRegistro).tmp"
     [IO.File]::WriteAllText($tmp, ($r | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
-    Move-Item -LiteralPath $tmp $script:rutaRegistro -Force
+    # Move-Item -Force de Windows PowerShell borra el destino antes de mover: cortada entre los dos pasos, la corrida
+    # quedaría solo con el .tmp. Replace aparta el registro anterior antes de poner el .tmp en su lugar, así que en todo
+    # momento queda el .json o el .tmp completo (ver Limpiar-Registros). [NullString]::Value, porque $null llega a un
+    # parámetro string como texto vacío.
+    if (Test-Path -LiteralPath $script:rutaRegistro) { [IO.File]::Replace($tmp, $script:rutaRegistro, [NullString]::Value) }
+    else { [IO.File]::Move($tmp, $script:rutaRegistro) }
 }
 
 function Anotar-Proceso([Diagnostics.Process]$p) {
@@ -305,7 +310,15 @@ function Limpiar-Registros() {
     $res = [pscustomobject]@{ Quitado = (New-Object Collections.Generic.List[string]); Dejado = (New-Object Collections.Generic.List[string])
         Nombrados = (New-Object Collections.Generic.List[string]) }
     if (-not (Test-Path -LiteralPath $script:dirRegistros)) { return $res }
-    Remove-Item (Join-Path $script:dirRegistros '*.json.tmp') -ErrorAction SilentlyContinue
+    # Un .tmp con su .json al lado es una escritura que no llegó a reemplazarlo. Sin el .json, el .tmp es el registro:
+    # la corrida se cortó dentro de Replace, después de apartar el .json. Uno que no se puede leer es la primera
+    # escritura cortada, que va antes de que la corrida cree nada.
+    foreach ($t in @(Get-ChildItem -LiteralPath $script:dirRegistros -Filter '*.json.tmp' -File)) {
+        $json = $t.FullName.Substring(0, $t.FullName.Length - 4)
+        $leido = $null
+        if (-not (Test-Path -LiteralPath $json)) { try { $leido = [IO.File]::ReadAllText($t.FullName) | ConvertFrom-Json } catch { } }
+        if ($leido) { [IO.File]::Move($t.FullName, $json) } else { Remove-Item -LiteralPath $t.FullName }
+    }
     foreach ($f in @(Get-ChildItem -LiteralPath $script:dirRegistros -Filter '*.json' -File)) {
         try { $reg = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json }
         catch { throw "No se puede leer el registro de corrida $($f.FullName): $($_.Exception.Message)" }
@@ -717,6 +730,51 @@ try {
             foreach ($s in $subs) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($s, $false) }
             Remove-Item -LiteralPath $parecida -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    # Un registro que solo quedó como .tmp (la corrida se cortó dentro del reemplazo) nombra lo que la corrida dejó; un
+    # .tmp con su .json al lado es una escritura que no llegó a reemplazarlo, y uno que no se puede leer, la primera
+    # escritura cortada.
+    Prueba 'corrida: al empezar toma como registro un .json.tmp que no tiene su .json al lado' {
+        $base = Join-Path $temporal ('tmp-' + (Aleatorio))
+        $dirReg = Join-Path $base 'registros'
+        New-Item -ItemType Directory $dirReg | Out-Null
+        $ids = @(('r1-' + (Aleatorio)), ('r2-' + (Aleatorio)))
+        $temps = @((Join-Path $base 't1'), (Join-Path $base 't2'))
+        foreach ($i in 0, 1) {
+            New-Item -ItemType Directory $temps[$i] | Out-Null
+            [IO.File]::WriteAllText((Join-Path $temps[$i] $marcaCorrida), $ids[$i])
+        }
+        $sub = $prefijoSubclave + (Aleatorio)
+        $script:registro.subclaves.Add($sub); Guardar-Registro
+        try {
+            $c = Nuevo-Centinela 'anthropic'
+            $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub)
+            try { $k.SetValue('TRANSFORMS_API_KEY', $c, [Microsoft.Win32.RegistryValueKind]::String) } finally { $k.Close() }
+            $soloTmp = [ordered]@{ id = $ids[0]; entorno = $sub; temporales = @($temps[0]); procesos = @(); claves = @(Sha256 $c); subclaves = @($sub)
+                local = $null; localHashes = @(); salidas = $null; guardadas = $null }
+            $conJson = [ordered]@{ id = $ids[1]; entorno = $null; temporales = @($temps[1]); procesos = @(); claves = @(); subclaves = @()
+                local = $null; localHashes = @(); salidas = $null; guardadas = $null }
+            $tmpDeJson = [ordered]@{ id = $ids[1]; entorno = $null; temporales = @(); procesos = @(); claves = @(); subclaves = @()
+                local = $null; localHashes = @(); salidas = $null; guardadas = $null }
+            $utf8 = New-Object Text.UTF8Encoding $false
+            [IO.File]::WriteAllText((Join-Path $dirReg "$($ids[0]).json.tmp"), ($soloTmp | ConvertTo-Json -Depth 5), $utf8)
+            [IO.File]::WriteAllText((Join-Path $dirReg "$($ids[1]).json"), ($conJson | ConvertTo-Json -Depth 5), $utf8)
+            [IO.File]::WriteAllText((Join-Path $dirReg "$($ids[1]).json.tmp"), ($tmpDeJson | ConvertTo-Json -Depth 5), $utf8)
+            [IO.File]::WriteAllText((Join-Path $dirReg 'cortado.json.tmp'), '{ "id": "cort', $utf8)
+
+            $propio = $script:dirRegistros
+            $script:dirRegistros = $dirReg
+            try { $res = Limpiar-Registros } finally { $script:dirRegistros = $propio }
+
+            Igual 0 @(Get-ChildItem $dirReg -File).Count 'archivos que quedaron en la carpeta de registros'
+            Afirmar ($null -eq [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub)) 'no se quitó la subclave que nombra el .tmp sin .json'
+            Afirmar (-not (Test-Path $temps[0])) 'no se quitó la carpeta que nombra el .tmp sin .json'
+            Afirmar (-not (Test-Path $temps[1])) 'no se quitó la carpeta que nombra el .json que tenía un .tmp al lado'
+            foreach ($q in $sub, $temps[0], $temps[1]) {
+                Afirmar (@($res.Quitado | Where-Object { $_.Contains($q) }).Count) "no se informó que se quitó $q (quitado: $($res.Quitado -join ' / '))"
+            }
+        } finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($sub, $false) }
     }
 
     # TRANSFORMS_API_KEY y los registros de corrida son de la cuenta: el candado tiene que verse desde cualquier sesión de
@@ -1292,6 +1350,23 @@ try {
             try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
             Igual 0 $capturasDePrueba.Count 'envíos con provider seguido de un espacio eme'
             Afirmar ($fallo -and $fallo.Contains('Valor no válido en la configuración: provider=')) "el motivo no nombra provider: $fallo"
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # En las expresiones de LeerIni el . no toma un retorno de carro y el $ también va antes de uno que termina la línea:
+    # una línea con un retorno de carro suelto en el medio del valor o del nombre de la sección no cuenta, y uno que
+    # queda al final después de recortar no pasa al valor.
+    Prueba 'probar.ps1: un retorno de carro suelto dentro de una línea del config.local.ini se lee como en la entrada sin red' {
+        try {
+            Escribir-LocalDelCheckout "[general]`r`nmodel=modelo-a`rb`r`neffort=high`r `r`n[otr`ra]`r`nmax_tokens=4000`r`n"
+            $capturasDePrueba.Clear()
+            & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null
+            Igual 1 $capturasDePrueba.Count 'envíos con retornos de carro sueltos en el config.local.ini'
+            $cuerpo = $capturasDePrueba[0].Cuerpo | ConvertFrom-Json
+            Igual 'claude-sonnet-5-5' $cuerpo.model 'model con un retorno de carro en el medio del valor'
+            Igual 'high' $cuerpo.output_config.effort 'effort seguido de un retorno de carro y un espacio'
+            Igual 4000 $cuerpo.max_tokens 'max_tokens después de una sección con un retorno de carro en el nombre'
+            Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('system', 'messages') @('x-api-key', 'content-type') $claveA
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
