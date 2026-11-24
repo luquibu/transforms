@@ -1,10 +1,11 @@
 ﻿<#
 .SYNOPSIS
-Corre todas las pruebas del repositorio sin red y sin pedidos a ningún proveedor. Sale 0 si pasan todas y 1 si alguna falla.
+Corre todas las pruebas del repositorio sin red y sin pedidos a ningún proveedor. Sale 0 si pasan todas y 1 si alguna falla
+o si al terminar no pudo quitar algo de lo que creó.
 
 .DESCRIPTION
 Grupos: la entrada sin red (tests\pedido-sin-red.ahk) sobre configuraciones de prueba; la lectura de respuestas con el
-transporte sustituido (tests\respuestas.ahk); el pedido de tests\probar.ps1 con Invoke-RestMethod sustituido; el
+transporte sustituido (tests\respuestas.ahk); el pedido de tests\probar.ps1 con Enviar-Http sustituido; el
 recorrido del atajo con transforms.ahk entero (tests\atajo\envoltorio.ahk), comparado con el commit 11646f1; y la
 entrada sin red con una instancia de transforms.ahk corriendo.
 
@@ -200,7 +201,11 @@ function Guardar-Registro() {
             if (-not $p.HasExited -and $script:inicios.ContainsKey($p.Id)) { [ordered]@{ id = $p.Id; inicio = $script:inicios[$p.Id]; ruta = $ahk } }
         })
     $tmp = "$($script:rutaRegistro).tmp"
-    [IO.File]::WriteAllText($tmp, ($r | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    # Flush($true) lleva el .tmp al disco antes de que reemplace al registro: sin eso, un corte de luz puede dejar un
+    # registro vacío o en ceros.
+    $bytes = (New-Object Text.UTF8Encoding $false).GetBytes(($r | ConvertTo-Json -Depth 5))
+    $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
     # Move-Item -Force de Windows PowerShell borra el destino antes de mover: cortada entre los dos pasos, la corrida
     # quedaría solo con el .tmp. Replace aparta el registro anterior antes de poner el .tmp en su lugar, así que en todo
     # momento queda el .json o el .tmp completo (ver Limpiar-Registros). [NullString]::Value, porque $null llega a un
@@ -311,17 +316,20 @@ function Limpiar-Registros() {
         Nombrados = (New-Object Collections.Generic.List[string]) }
     if (-not (Test-Path -LiteralPath $script:dirRegistros)) { return $res }
     # Un .tmp con su .json al lado es una escritura que no llegó a reemplazarlo. Sin el .json, el .tmp es el registro:
-    # la corrida se cortó dentro de Replace, después de apartar el .json. Uno que no se puede leer es la primera
-    # escritura cortada, que va antes de que la corrida cree nada.
+    # la corrida se cortó dentro de Replace, después de apartar el .json. Uno que no se puede leer, vacío o sin id es la
+    # primera escritura cortada, que va antes de que la corrida cree nada.
     foreach ($t in @(Get-ChildItem -LiteralPath $script:dirRegistros -Filter '*.json.tmp' -File)) {
         $json = $t.FullName.Substring(0, $t.FullName.Length - 4)
         $leido = $null
         if (-not (Test-Path -LiteralPath $json)) { try { $leido = [IO.File]::ReadAllText($t.FullName) | ConvertFrom-Json } catch { } }
-        if ($leido) { [IO.File]::Move($t.FullName, $json) } else { Remove-Item -LiteralPath $t.FullName }
+        if ($leido -and $leido.id) { [IO.File]::Move($t.FullName, $json) } else { Remove-Item -LiteralPath $t.FullName }
     }
     foreach ($f in @(Get-ChildItem -LiteralPath $script:dirRegistros -Filter '*.json' -File)) {
-        try { $reg = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json }
-        catch { throw "No se puede leer el registro de corrida $($f.FullName): $($_.Exception.Message)" }
+        # Un archivo vacío se lee como $null sin error: un registro sin id tampoco se puede usar.
+        try {
+            $reg = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json
+            if (-not $reg -or -not $reg.id) { throw 'no es un registro de corrida (está vacío o le falta el id)' }
+        } catch { throw "No se puede leer el registro de corrida $($f.FullName): $($_.Exception.Message)" }
         foreach ($n in @($reg.temporales) + @($reg.subclaves) + @($reg.entorno, $reg.salidas, $reg.guardadas, $reg.local)) { if ($n) { $res.Nombrados.Add($n) } }
         $r = Limpiar-Registro $reg
         foreach ($x in $r.Quitado) { $res.Quitado.Add($x) }
@@ -491,6 +499,7 @@ function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$acc
         $res = Get-Content $rutaResultado -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:ultimoAtajo = $res
         Afirmar ($res.activa -eq 1 -and $res.foco -eq 1 -and $res.seleccion -eq 1) "la ventana de prueba no tuvo foco o selección (activa=$($res.activa) foco=$($res.foco) selección=$($res.seleccion)): hace falta la sesión de escritorio sin otra ventana que robe el foco"
+        Igual 1 $res.sinAvisoPrevio 'transforms siguió mostrando un aviso 6 s antes de pulsar el atajo; sinAvisoPrevio'
         $errores = Join-Path $prueba 'errores.log'
         if (Test-Path $errores) { throw "transforms registro un error: $(Get-Content $errores -Raw)" }
         $sinCopia = @($res.avisos | Where-Object { $_ -like 'No hay texto seleccionado*' }).Count -and $res.textoFinal -ceq $textoAtajo
@@ -505,7 +514,8 @@ function Afirmar-SinCambios($res, [string]$que) {
     Igual 1 $res.portapapelesIgual "$que, portapapeles con el valor de control"
 }
 
-# El texto intacto solo no prueba que el atajo corrió: tiene que haber aparecido el aviso, que contiene $parte.
+# El texto intacto solo no prueba que el atajo corrió: tiene que haber aparecido el aviso, que contiene $parte. El
+# conductor solo junta los avisos que aparecen después de pulsar el atajo.
 function Afirmar-Aviso($res, [string]$parte, [string]$que) {
     Afirmar (@($res.avisos | Where-Object { $_.Contains($parte) }).Count) "no apareció el aviso con '$parte' ($que; avisos: $($res.avisos -join ' / '))"
 }
@@ -777,8 +787,24 @@ try {
         } finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($sub, $false) }
     }
 
-    # TRANSFORMS_API_KEY y los registros de corrida son de la cuenta: el candado tiene que verse desde cualquier sesión de
-    # Windows de la cuenta, y eso solo pasa con un mutex en el espacio Global\.
+    # Un corte de luz puede dejar un registro vacío: se lee como $null sin error. Ese y uno sin id no se pueden usar, y
+    # el error nombra el archivo para que se lo pueda revisar.
+    Prueba 'corrida: al empezar, un registro vacío o sin id se informa con la ruta del archivo' {
+        foreach ($c in @(@('vacío', ''), @('sin id', '{ "temporales": [], "subclaves": [] }'))) {
+            $dirReg = Join-Path $temporal ('registros-' + (Aleatorio))
+            New-Item -ItemType Directory $dirReg | Out-Null
+            $archivo = Join-Path $dirReg 'r.json'
+            [IO.File]::WriteAllText($archivo, $c[1], (New-Object Text.UTF8Encoding $false))
+            $propio = $script:dirRegistros
+            $script:dirRegistros = $dirReg
+            $fallo = $null
+            try { Limpiar-Registros | Out-Null } catch { $fallo = $_.Exception.Message } finally { $script:dirRegistros = $propio }
+            Afirmar ($fallo -and $fallo.Contains("No se puede leer el registro de corrida $archivo")) "registro $($c[0]): el error no nombra el archivo: $fallo"
+        }
+    }
+
+    # TRANSFORMS_API_KEY y los registros de corrida son de la cuenta: el candado tiene que verse desde cualquier sesión
+    # de Windows de la cuenta, y eso solo pasa con un mutex en el espacio Global\.
     Prueba 'corrida: el candado de la corrida vale para la cuenta en todas las sesiones de Windows' {
         $nombre = "Global\transforms-correr-pruebas-$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
         $m = $null
@@ -1017,6 +1043,51 @@ try {
         $m
     }
 
+    # Un texto del servidor entra en el aviso con DetalleDelProveedor: una línea, cortada y con cada clave citada
+    # enmascarada. Un status o un reason que no es un string no se muestra.
+    Prueba 'respuestas: el aviso enmascara una clave citada y lleva status y reason en una línea, sin fallar si no son texto' {
+        $casos = @(
+            @{ nombre = 'Anthropic 400 con clave'; cfg = $cfgAnthropic; estado = 400; cuerpo = @{ type = 'error'; error = @{ type = 'invalid_request_error'; message = 'Invalid header sk-ant-api03-AbCdEf123456_x, task-update ok, sk-ab' } } },
+            @{ nombre = 'OpenAI 400 con clave enmascarada'; cfg = $cfgOpenAI; estado = 400; cuerpo = @{ error = @{ type = 'invalid_request_error'; message = 'Incorrect API key provided: sk-proj-****abcd. Check it.' } } },
+            @{ nombre = 'OpenAI failed con clave'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'failed'; error = @{ code = 'server_error'; message = 'Key sk-abc.def*ghi failed' }; output = @() } },
+            @{ nombre = 'OpenAI status objeto'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = @{ x = 1 }; output = @() } },
+            @{ nombre = 'OpenAI status número'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 5; output = @() } },
+            @{ nombre = 'OpenAI status con clave y dos líneas'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = "raro sk-abcdefgh`nsegunda"; output = @() } },
+            @{ nombre = 'OpenAI reason lista'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'incomplete'; incomplete_details = @{ reason = @(1, 2) }; output = @() } },
+            @{ nombre = 'OpenAI reason con clave y dos líneas'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'incomplete'; incomplete_details = @{ reason = "x sk-ant-abcdef1234`ny" }; output = @() } }
+        )
+        $r = Correr-Respuestas $casos
+        foreach ($n in $r.Keys) { Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar" }
+        Igual 'La API rechazó el pedido (400): Invalid header sk-***, task-update ok, sk-ab' $r['Anthropic 400 con clave'].error 'aviso con una clave de Anthropic'
+        Igual 'OpenAI: La API rechazó el pedido (400): Incorrect API key provided: sk-*** Check it.' $r['OpenAI 400 con clave enmascarada'].error 'aviso con una clave enmascarada'
+        Igual 'OpenAI no completó la respuesta (status failed: Key sk-*** failed); el texto quedó como estaba.' $r['OpenAI failed con clave'].error 'aviso de failed con una clave'
+        foreach ($n in 'OpenAI status objeto', 'OpenAI status número') {
+            Igual 'OpenAI no completó la respuesta (status ); el texto quedó como estaba.' $r[$n].error "aviso con $n"
+        }
+        Igual 'OpenAI no completó la respuesta (status raro sk-***); el texto quedó como estaba.' $r['OpenAI status con clave y dos líneas'].error 'aviso de un status con una clave'
+        Igual 'La respuesta quedó incompleta; el texto quedó como estaba.' $r['OpenAI reason lista'].error 'aviso con un reason que no es un string'
+        Igual 'La respuesta quedó incompleta (x sk-***); el texto quedó como estaba.' $r['OpenAI reason con clave y dos líneas'].error 'aviso de un reason con una clave'
+    }
+
+    # 229.md: solo se pega el valor exacto completed. Los valores de la respuesta se comparan distinguiendo mayúsculas;
+    # un stop_reason REFUSAL no es refusal, así que su texto se pega.
+    Prueba 'respuestas: status, el type de un item, de una parte y de un bloque y stop_reason se comparan exactos' {
+        $casos = @(
+            @{ nombre = 'COMPLETED'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'COMPLETED'; output = @(Mensaje @('no se pega')) } },
+            @{ nombre = 'Incomplete'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'Incomplete'; incomplete_details = @{ reason = 'max_output_tokens' }; output = @(Mensaje @('no se pega')) } },
+            @{ nombre = 'item Message'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(@{ type = 'Message'; content = @(@{ type = 'output_text'; text = 'no se pega' }) }) } },
+            @{ nombre = 'parte OUTPUT_TEXT'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(@{ type = 'message'; content = @(@{ type = 'OUTPUT_TEXT'; text = 'no se pega' }) }) } },
+            @{ nombre = 'bloque Text'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'end_turn'; content = @(@{ type = 'Text'; text = 'no se pega' }) } },
+            @{ nombre = 'stop_reason REFUSAL'; cfg = $cfgAnthropic; estado = 200; cuerpo = @{ stop_reason = 'REFUSAL'; content = @(@{ type = 'text'; text = 'se pega' }) } }
+        )
+        $r = Correr-Respuestas $casos
+        foreach ($n in 'COMPLETED', 'Incomplete', 'item Message', 'parte OUTPUT_TEXT', 'bloque Text') { Afirmar ($null -eq $r[$n].texto) "el caso $n produjo texto para pegar: $($r[$n].texto)" }
+        Igual 'OpenAI no completó la respuesta (status COMPLETED); el texto quedó como estaba.' $r['COMPLETED'].error 'aviso con status COMPLETED'
+        Igual 'OpenAI no completó la respuesta (status Incomplete); el texto quedó como estaba.' $r['Incomplete'].error 'aviso con status Incomplete'
+        foreach ($n in 'item Message', 'parte OUTPUT_TEXT', 'bloque Text') { Igual 'La respuesta llegó vacía; el texto quedó como estaba.' $r[$n].error "aviso con $n" }
+        Igual 'se pega' $r['stop_reason REFUSAL'].texto 'texto con stop_reason REFUSAL'
+    }
+
     Prueba 'respuestas de OpenAI: el texto sale solo de los mensajes finales y completos' {
         $casos = @(
             @{ nombre = 'dos partes'; cfg = $cfgOpenAI; estado = 200; cuerpo = @{ status = 'completed'; output = @(Mensaje @('Hola', ' mundo')) } },
@@ -1114,50 +1185,39 @@ try {
 
     # --- tests\probar.ps1 ----------------------------------------------------------------------------------------
 
-    # Sustituto de Invoke-RestMethod, definido en el ámbito que llama a probar.ps1: guarda el pedido (con la clave
-    # cambiada por su SHA256) y devuelve una respuesta del proveedor de la URL para que el script termine, o el JSON de
-    # $respuestaDePrueba.Json si una prueba lo puso. Con $respuestaDePrueba.Falla lanza el error que lanza el cmdlet real:
-    # @{ Redireccion = $true } el de Windows PowerShell ante una redirección con -MaximumRedirection 0 (sin el estado), y
-    # @{ Estado = <n>; Cuerpo = '<json>' } el de un error HTTP, con el estado en Exception.Response.StatusCode y el
-    # cuerpo del proveedor en ErrorDetails, como en Windows PowerShell y en PowerShell 7 (que entrega así también un 3xx).
+    # Sustituto de Enviar-Http de probar.ps1, definido en el ámbito que llama a probar.ps1, que entonces no define el
+    # suyo: guarda el pedido (con la clave cambiada por su SHA256) y devuelve el estado y los bytes de una respuesta del
+    # proveedor de la URL para que el script termine, o los del JSON de $respuestaDePrueba.Json si una prueba lo puso, o
+    # @{ Estado = <n>; Cuerpo = '<json>' } de $respuestaDePrueba.Falla. Los bytes son UTF-8, sin un charset que los
+    # nombre, como los de una respuesta application/json. Invoke-RestMethod e Invoke-WebRequest lanzan: probar.ps1 no
+    # tiene que llegar a la red por otro camino.
     $capturasDePrueba = New-Object System.Collections.Generic.List[object]
     $respuestaDePrueba = @{ Json = $null; Falla = $null }
-    function Invoke-RestMethod {
-        [CmdletBinding()]
-        param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec, $MaximumRedirection)
-        $encabezados = @{}
-        foreach ($n in $Headers.Keys) {
-            $v = $Headers[$n]
+    function Invoke-RestMethod { throw 'probar.ps1 llamó a Invoke-RestMethod.' }
+    function Invoke-WebRequest { throw 'probar.ps1 llamó a Invoke-WebRequest.' }
+    function Enviar-Http([string]$Uri, [hashtable]$Encabezados, [byte[]]$Cuerpo, [int]$TimeoutSec) {
+        $vistos = @{}
+        foreach ($n in $Encabezados.Keys) {
+            $v = $Encabezados[$n]
             if ($n -eq 'x-api-key') { $v = 'sha256:' + (Sha256 $v) }
             elseif ($n -eq 'Authorization') {
                 if ($v.StartsWith('Bearer ', [StringComparison]::Ordinal)) { $v = 'Bearer sha256:' + (Sha256 $v.Substring(7)) } else { $v = 'sha256:' + (Sha256 $v) }
             }
-            $encabezados[$n] = $v
+            $vistos[$n] = $v
         }
-        $capturasDePrueba.Add([pscustomobject]@{ Uri = $Uri; Encabezados = $encabezados; ContentType = $ContentType
-            Cuerpo = [Text.Encoding]::UTF8.GetString($Body); MaximumRedirection = $MaximumRedirection })
+        $capturasDePrueba.Add([pscustomobject]@{ Uri = $Uri; Encabezados = $vistos; Cuerpo = [Text.Encoding]::UTF8.GetString($Cuerpo); TimeoutSec = $TimeoutSec })
+        $utf8 = New-Object Text.UTF8Encoding $false
         if ($respuestaDePrueba.Falla) {
             $f = $respuestaDePrueba.Falla
-            if ($f.Redireccion) {
-                $er = New-Object Management.Automation.ErrorRecord((New-Object InvalidOperationException), 'MaximumRedirectExceeded,Microsoft.PowerShell.Commands.InvokeRestMethodCommand', 'InvalidOperation', $null)
-                $er.ErrorDetails = New-Object Management.Automation.ErrorDetails 'The maximum redirection count has been exceeded.'
-            } else {
-                $ex = New-Object Exception "Response status code does not indicate success: $($f.Estado)."
-                Add-Member -InputObject $ex NoteProperty Response ([pscustomobject]@{ StatusCode = $f.Estado })
-                $er = New-Object Management.Automation.ErrorRecord($ex, 'WebCmdletWebResponseException,Microsoft.PowerShell.Commands.InvokeRestMethodCommand', 'InvalidOperation', $null)
-                if ($f.Cuerpo) { $er.ErrorDetails = New-Object Management.Automation.ErrorDetails $f.Cuerpo }
-            }
-            $PSCmdlet.ThrowTerminatingError($er)
+            return @{ Estado = $f.Estado; Bytes = $utf8.GetBytes([string]$f.Cuerpo) }
         }
-        if ($respuestaDePrueba.Json) {
-            $respuestaDePrueba.Json | ConvertFrom-Json
-        } elseif ($Uri -like 'https://api.openai.com/*') {
-            [pscustomobject]@{ status = 'completed'; output = @([pscustomobject]@{ type = 'message'; content = @([pscustomobject]@{ type = 'output_text'; text = 'salida de prueba' }) })
-                usage = [pscustomobject]@{ input_tokens = 10; output_tokens = 5; input_tokens_details = [pscustomobject]@{ cached_tokens = 0 } } }
+        $json = if ($respuestaDePrueba.Json) { $respuestaDePrueba.Json }
+        elseif ($Uri -like 'https://api.openai.com/*') {
+            '{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"salida de prueba"}]}],"usage":{"input_tokens":10,"output_tokens":5,"input_tokens_details":{"cached_tokens":0}}}'
         } else {
-            [pscustomobject]@{ content = @([pscustomobject]@{ type = 'text'; text = 'salida de prueba' }); stop_reason = 'end_turn'
-                usage = [pscustomobject]@{ input_tokens = 10; output_tokens = 5; cache_read_input_tokens = 0; cache_creation_input_tokens = 0 } }
+            '{"content":[{"type":"text","text":"salida de prueba"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}'
         }
+        @{ Estado = 200; Bytes = $utf8.GetBytes($json) }
     }
 
     $casosCorto = Join-Path $temporal 'casos-corto'
@@ -1293,13 +1353,15 @@ try {
         } finally { $respuestaDePrueba.Json = $null; Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
-    # Windows PowerShell reenvía x-api-key al host que nombra una redirección, y el error de Invoke-RestMethod imprime el
-    # cuerpo del proveedor. El cuerpo de prueba lleva un texto que no puede aparecer en el motivo de 401 y 403.
-    Prueba 'probar.ps1: no sigue redirecciones y avisa un 3xx o un error HTTP con el motivo del atajo, sin el mensaje del proveedor con 401 y 403' {
+    # Enviar-Http devuelve la respuesta de cualquier estado sin seguir redirecciones (lo prueba 'Enviar-Http devuelve
+    # los bytes...'); probar.ps1 lee solo un 200. El cuerpo de prueba lleva un texto que no puede aparecer en el motivo
+    # de 401 y 403.
+    Prueba 'probar.ps1: un 3xx, un 2xx que no es 200 o un error HTTP cortan con el motivo del atajo, sin el mensaje del proveedor con 401 y 403' {
         $citado = 'clave-citada-' + (Aleatorio)
         $casos = @(
-            @{ Que = 'redirección en Windows PowerShell'; Provider = 'anthropic'; Falla = @{ Redireccion = $true }; Contiene = 'La API respondió con una redirección, que no se sigue' },
-            @{ Que = '302 en PowerShell 7'; Provider = 'anthropic'; Falla = @{ Estado = 302 }; Contiene = 'La API respondió con una redirección (302), que no se sigue' },
+            @{ Que = '302'; Provider = 'anthropic'; Falla = @{ Estado = 302 }; Contiene = 'La API respondió con una redirección (302), que no se sigue' },
+            @{ Que = '201 con una respuesta completa'; Provider = 'anthropic'; Contiene = 'Error HTTP 201'
+                Falla = @{ Estado = 201; Cuerpo = '{"stop_reason":"end_turn","content":[{"type":"text","text":"no se guarda"}]}' } },
             @{ Que = '307 de OpenAI'; Provider = 'openai'; Falla = @{ Estado = 307 }; Contiene = 'OpenAI: La API respondió con una redirección (307), que no se sigue' },
             @{ Que = '400 con dos líneas'; Provider = 'anthropic'; Contiene = 'La API rechazó el pedido (400): Primera línea del error.'; NoContiene = 'Segunda'
                 Falla = @{ Estado = 400; Cuerpo = '{"type":"error","error":{"type":"invalid_request_error","message":"Primera línea del error.\rSegunda línea"}}' } }
@@ -1321,7 +1383,6 @@ try {
                 $fallo = $null
                 try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
                 Igual 1 $capturasDePrueba.Count "envíos con $($c.Que)"
-                Igual '0' "$($capturasDePrueba[0].MaximumRedirection)" "-MaximumRedirection con $($c.Que)"
                 Afirmar ($fallo -and $fallo.Contains($c.Contiene)) "el motivo con $($c.Que) no dice '$($c.Contiene)': $fallo"
                 if ($c.NoContiene) { Afirmar (-not $fallo.Contains($c.NoContiene)) "el motivo con $($c.Que) muestra el mensaje del proveedor: $fallo" }
                 Afirmar (-not (Test-Path $salida)) "se guardó una salida con $($c.Que)"
@@ -1367,6 +1428,183 @@ try {
             Igual 'high' $cuerpo.output_config.effort 'effort seguido de un retorno de carro y un espacio'
             Igual 4000 $cuerpo.max_tokens 'max_tokens después de una sección con un retorno de carro en el nombre'
             Comparar-ConSinRed $capturasDePrueba[0] $textoCorto @('system', 'messages') @('x-api-key', 'content-type') $claveA
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # El mismo cuerpo en el atajo (respuestas.ahk, con Pedir) y en probar.ps1 da el mismo aviso, o el mismo texto si se
+    # pega: claves citadas, status y reason que no son texto y valores del protocolo que solo difieren en mayúsculas.
+    Prueba 'probar.ps1: el aviso de cada respuesta es el del atajo, con claves citadas, status y reason que no son texto y valores en otras mayúsculas' {
+        $casos = @(
+            @{ nombre = 'Anthropic 400 con clave'; Provider = 'anthropic'; Estado = 400; Json = '{"type":"error","error":{"type":"invalid_request_error","message":"Invalid header sk-ant-api03-AbCdEf123456_x, task-update ok, sk-ab"}}' },
+            @{ nombre = 'OpenAI 400 con clave enmascarada'; Provider = 'openai'; Estado = 400; Json = '{"error":{"type":"invalid_request_error","message":"Incorrect API key provided: sk-proj-****abcd. Check it."}}' },
+            @{ nombre = 'OpenAI failed con clave'; Provider = 'openai'; Estado = 200; Json = '{"status":"failed","error":{"code":"server_error","message":"Key sk-abc.def*ghi failed"},"output":[]}' },
+            @{ nombre = 'OpenAI status objeto'; Provider = 'openai'; Estado = 200; Json = '{"status":{"x":1},"output":[]}' },
+            @{ nombre = 'OpenAI status número'; Provider = 'openai'; Estado = 200; Json = '{"status":5,"output":[]}' },
+            @{ nombre = 'OpenAI status con clave y dos líneas'; Provider = 'openai'; Estado = 200; Json = '{"status":"raro sk-abcdefgh\nsegunda","output":[]}' },
+            @{ nombre = 'OpenAI reason lista'; Provider = 'openai'; Estado = 200; Json = '{"status":"incomplete","incomplete_details":{"reason":[1,2]},"output":[]}' },
+            @{ nombre = 'OpenAI reason con clave'; Provider = 'openai'; Estado = 200; Json = '{"status":"incomplete","incomplete_details":{"reason":"x sk-ant-abcdef1234\ny"},"output":[]}' },
+            @{ nombre = 'OpenAI COMPLETED'; Provider = 'openai'; Estado = 200; Json = '{"status":"COMPLETED","output":[{"type":"message","content":[{"type":"output_text","text":"no se pega"}]}]}' },
+            @{ nombre = 'OpenAI Incomplete'; Provider = 'openai'; Estado = 200; Json = '{"status":"Incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}' },
+            @{ nombre = 'OpenAI item Message'; Provider = 'openai'; Estado = 200; Json = '{"status":"completed","output":[{"type":"Message","content":[{"type":"output_text","text":"no se pega"}]}]}' },
+            @{ nombre = 'Anthropic bloque Text'; Provider = 'anthropic'; Estado = 200; Json = '{"stop_reason":"end_turn","content":[{"type":"Text","text":"no se pega"}]}' },
+            @{ nombre = 'Anthropic stop_reason REFUSAL'; Provider = 'anthropic'; Estado = 200; Json = '{"stop_reason":"REFUSAL","content":[{"type":"text","text":"se pega"}]}' }
+        )
+        $atajo = Correr-Respuestas @($casos | ForEach-Object { @{ nombre = $_.nombre; cfg = $(if ($_.Provider -eq 'openai') { $cfgOpenAI } else { $cfgAnthropic }); estado = $_.Estado; cuerpo = ($_.Json | ConvertFrom-Json) } })
+        $salida = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.txt'
+        try {
+            foreach ($c in $casos) {
+                if ($c.Provider -eq 'openai') { Escribir-LocalDelCheckout $localOpenAIProbar; Poner-Clave $claveO }
+                else { Remove-Item $rutaLocal -ErrorAction SilentlyContinue; Poner-Clave $claveA }
+                if ($c.Estado -eq 200) { $respuestaDePrueba.Json = $c.Json } else { $respuestaDePrueba.Falla = @{ Estado = $c.Estado; Cuerpo = $c.Json } }
+                $capturasDePrueba.Clear()
+                Remove-Item $salida -ErrorAction SilentlyContinue
+                $aviso = $null
+                try {
+                    $lineas = @(& $probar -Solo pulir-espanol -Casos $casosCorto)
+                    $aviso = @($lineas | Where-Object { $_ -is [string] -and $_.StartsWith('No se guardó pulir-espanol\corto: ') } | ForEach-Object { $_.Substring('No se guardó pulir-espanol\corto: '.Length) })[0]
+                } catch { $aviso = $_.Exception.Message }
+                finally { $respuestaDePrueba.Json = $null; $respuestaDePrueba.Falla = $null }
+                Igual 1 $capturasDePrueba.Count "envíos con $($c.nombre)"
+                if ($null -ne $atajo[$c.nombre].texto) {
+                    Igual $atajo[$c.nombre].texto ([IO.File]::ReadAllText($salida)) "texto guardado con $($c.nombre)"
+                } else {
+                    Igual $atajo[$c.nombre].error $aviso "aviso de probar.ps1 con $($c.nombre)"
+                    Afirmar (-not (Test-Path $salida)) "se guardó la salida de $($c.nombre)"
+                }
+            }
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Enviar-Http devuelve bytes, sin un charset que los nombre: probar.ps1 los lee como UTF-8, como Utf8Text del atajo.
+    # Invoke-RestMethod de Windows PowerShell leía como Latin-1 un application/json sin charset.
+    Prueba 'probar.ps1: una respuesta con acentos y sin charset se lee como UTF-8, en la salida, en la segunda pasada y en un error' {
+        $acentos = 'canción, ñandú y pingüino'
+        $salida = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.txt'
+        $salida2 = Join-Path $PSScriptRoot 'salidas\pulir-espanol\corto.2.txt'
+        try {
+            $respuestaDePrueba.Json = '{"stop_reason":"end_turn","content":[{"type":"text","text":"' + $acentos + '"}]}'
+            $capturasDePrueba.Clear()
+            Remove-Item $salida, $salida2 -ErrorAction SilentlyContinue
+            & $probar -Solo pulir-espanol -Casos $casosCorto -SegundaPasada | Out-Null
+            Igual 2 $capturasDePrueba.Count 'envíos con -SegundaPasada'
+            Igual $acentos ([IO.File]::ReadAllText($salida)) 'salida guardada'
+            Igual $acentos (($capturasDePrueba[1].Cuerpo | ConvertFrom-Json).messages[0].content) 'texto de la segunda pasada'
+            $respuestaDePrueba.Json = $null
+            $respuestaDePrueba.Falla = @{ Estado = 400; Cuerpo = '{"type":"error","error":{"type":"invalid_request_error","message":"' + $acentos + '"}}' }
+            $fallo = $null
+            try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+            Igual "La API rechazó el pedido (400): $acentos" $fallo 'aviso de un error con acentos'
+        } finally { $respuestaDePrueba.Json = $null; $respuestaDePrueba.Falla = $null }
+    }
+
+    # El Enviar-Http real de probar.ps1 contra un servidor de este equipo (localhost), sin pedidos a un proveedor: manda
+    # los encabezados y el cuerpo, devuelve el estado y los bytes tal como llegan, también con un error y con un 2xx que
+    # no es 200, y no sigue una redirección.
+    Prueba 'probar.ps1: Enviar-Http devuelve el estado y los bytes de la respuesta y no sigue redirecciones' {
+        $ast = [Management.Automation.Language.Parser]::ParseFile($probar, [ref]$null, [ref]$null)
+        $def = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Enviar-Http' }, $true)
+        Afirmar $def 'probar.ps1 no define Enviar-Http'
+        . ([scriptblock]::Create(($def.Extent.Text -replace '^function Enviar-Http', 'function Enviar-HttpReal')))
+        $puerto = Get-Random -Minimum 20000 -Maximum 40000
+        $base = "http://localhost:$puerto/"
+        $listo = Join-Path $temporal ('servidor-' + (Aleatorio))
+        $servidor = Start-Job -ArgumentList $base, $listo -ScriptBlock {
+            param($base, $listo)
+            $l = New-Object Net.HttpListener; $l.Prefixes.Add($base); $l.Start()
+            [IO.File]::WriteAllText($listo, 'listo')
+            $vistos = New-Object Collections.Generic.List[string]
+            try {
+                while ($true) {
+                    $c = $l.GetContext()
+                    $ruta = $c.Request.Url.AbsolutePath
+                    $leido = (New-Object IO.StreamReader($c.Request.InputStream, [Text.Encoding]::UTF8)).ReadToEnd()
+                    $vistos.Add("$ruta|$($c.Request.Headers['x-prueba'])|$leido")
+                    $estado = 200; $cuerpo = '{"t":"canción"}'
+                    switch ($ruta) {
+                        '/creado' { $estado = 201 }
+                        '/error' { $estado = 400; $cuerpo = '{"error":{"message":"canción inválida"}}' }
+                        '/redir' { $estado = 302; $cuerpo = ''; $c.Response.RedirectLocation = $base + 'destino' }
+                    }
+                    $b = [Text.Encoding]::UTF8.GetBytes($cuerpo)
+                    $c.Response.StatusCode = $estado
+                    if ($cuerpo) { $c.Response.ContentType = 'application/json' }
+                    $c.Response.ContentLength64 = $b.Length
+                    $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close()
+                    if ($ruta -eq '/fin') { break }
+                }
+            } finally { $l.Stop() }
+            $vistos
+        }
+        try {
+            $limite = (Get-Date).AddSeconds(30)
+            while (-not (Test-Path $listo)) {
+                Afirmar ($servidor.State -eq 'Running' -or $servidor.State -eq 'NotStarted') "el servidor de prueba no arrancó: $($servidor.ChildJobs[0].JobStateInfo.Reason)"
+                Afirmar ((Get-Date) -lt $limite) 'el servidor de prueba no arrancó en 30 s'
+                Start-Sleep -Milliseconds 100
+            }
+            $utf8 = New-Object Text.UTF8Encoding $false
+            $r = @{}
+            foreach ($ruta in 'utf8', 'creado', 'error', 'redir', 'fin') {
+                $r[$ruta] = Enviar-HttpReal ($base + $ruta) @{ 'x-prueba' = 'encabezado' } $utf8.GetBytes('{"pedido":"ñ"}') 10
+            }
+            $vistos = @(Receive-Job $servidor -Wait)
+            Igual 200 $r['utf8'].Estado 'estado de un 200'
+            Igual '{"t":"canción"}' ($utf8.GetString($r['utf8'].Bytes)) 'bytes de un application/json sin charset'
+            Igual 201 $r['creado'].Estado 'estado de un 201'
+            Igual 400 $r['error'].Estado 'estado de un 400'
+            Igual '{"error":{"message":"canción inválida"}}' ($utf8.GetString($r['error'].Bytes)) 'bytes de un 400'
+            Igual 302 $r['redir'].Estado 'estado de una redirección'
+            Igual '/utf8|encabezado|{"pedido":"ñ"} /creado|encabezado|{"pedido":"ñ"} /error|encabezado|{"pedido":"ñ"} /redir|encabezado|{"pedido":"ñ"} /fin|encabezado|{"pedido":"ñ"}' ($vistos -join ' ') 'pedidos que recibió el servidor (una redirección seguida pediría /destino)'
+        } finally { Stop-Job $servidor -ErrorAction SilentlyContinue; Remove-Job $servidor -Force -ErrorAction SilentlyContinue }
+    }
+
+    # Un -Solo mal escrito o una carpeta -Casos sin la subcarpeta del prompt no corren nada: probar.ps1 lo dice, nombra
+    # la carpeta y sale con error. La corrida en otro proceso no tiene el sustituto, pero no llega a enviar nada.
+    Prueba 'probar.ps1: sin ningún caso que coincida lo dice, nombra la carpeta y sale con error' {
+        $vacia = Join-Path $temporal ('casos-vacia-' + (Aleatorio))
+        New-Item -ItemType Directory $vacia | Out-Null
+        foreach ($c in @(@('-Solo mal escrito', @{ Solo = 'pulir-espanl'; Casos = $casosCorto }, $casosCorto), @('-Casos sin subcarpeta', @{ Casos = $vacia }, $vacia))) {
+            $argumentos = $c[1]
+            $capturasDePrueba.Clear()
+            $fallo = $null
+            try { & $probar @argumentos | Out-Null } catch { $fallo = $_.Exception.Message }
+            Igual 0 $capturasDePrueba.Count "envíos con $($c[0])"
+            Afirmar ($fallo -and $fallo.Contains('Ningún caso coincide') -and $fallo.Contains($c[2])) "con $($c[0]) el motivo no dice que ningún caso coincide en $($c[2]): $fallo"
+        }
+        $archivoClave = Join-Path $vacia 'clave.txt'
+        [IO.File]::WriteAllText($archivoClave, 'sk-ant-x')
+        $hijo = Start-Process powershell -ArgumentList (Argumentos @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $probar, '-Solo', 'pulir-espanl', '-Casos', $vacia, '-ArchivoClave', $archivoClave)) `
+            -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $vacia 'salida.txt') -RedirectStandardError (Join-Path $vacia 'errores.txt')
+        Afirmar ($hijo.ExitCode -ne 0) "probar.ps1 salió $($hijo.ExitCode) sin ningún caso que coincida"
+    }
+
+    # El atajo manda la selección con los CRLF cambiados por LF y recorta los prompts solo con " `t`r`n"; String.Trim()
+    # quitaría también el espacio duro y el salto de página. El prompt de prueba está en la carpeta temporal y
+    # config.local.ini lo nombra con una ruta relativa a prompts\.
+    Prueba 'probar.ps1: el texto del caso va con LF y el prompt se recorta como en el atajo' {
+        $dirPrompt = Join-Path $temporal ('prompt-' + (Aleatorio))
+        New-Item -ItemType Directory $dirPrompt | Out-Null
+        $rutaPrompt = Join-Path $dirPrompt 'blancos.md'
+        $duro = [string][char]0x00A0; $pagina = [string][char]0x000C
+        [IO.File]::WriteAllText($rutaPrompt, "$duro Instrucciones de prueba.$pagina$duro`r`n", (New-Object Text.UTF8Encoding $false))
+        $dirPrompts = Join-Path $raiz 'prompts'
+        Igual ([IO.Path]::GetPathRoot($dirPrompts)) ([IO.Path]::GetPathRoot($rutaPrompt)) 'unidad de la carpeta temporal y del checkout'
+        $subir = '..\' * @($dirPrompts.Substring([IO.Path]::GetPathRoot($dirPrompts).Length).Split('\') | Where-Object { $_ }).Count
+        $relativa = $subir + $rutaPrompt.Substring([IO.Path]::GetPathRoot($rutaPrompt).Length)
+        $casos = Join-Path $temporal ('casos-crlf-' + (Aleatorio))
+        New-Item -ItemType Directory (Join-Path $casos 'blancos') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $casos 'blancos\crlf.txt'), "línea uno`r`nlínea dos`r`n", (New-Object Text.UTF8Encoding $false))
+        try {
+            Escribir-LocalDelCheckout "[blancos]`r`nhotkey=^+!F2`r`nprompt=$relativa`r`nlabel=Probando`r`n"
+            $capturasDePrueba.Clear()
+            & $probar -Solo blancos -Casos $casos | Out-Null
+            Igual 1 $capturasDePrueba.Count 'envíos'
+            $cuerpo = $capturasDePrueba[0].Cuerpo | ConvertFrom-Json
+            Igual "línea uno`nlínea dos`n" $cuerpo.messages[0].content 'texto del caso con CRLF'
+            Afirmar ($cuerpo.system[0].text.EndsWith("Instrucciones de prueba.$pagina$duro")) 'el prompt perdió el espacio duro o el salto de página del final'
+            $sinRed = Pedido-SinRed 'blancos' "línea uno`nlínea dos`n"
+            Igual 0 $sinRed.Codigo "entrada sin red ($($sinRed.Errores))"
+            Igual (Canonico ($sinRed.Cuerpo | ConvertFrom-Json)) (Canonico $cuerpo) 'cuerpo de probar.ps1 y de la entrada sin red'
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
@@ -1648,6 +1886,22 @@ try {
         } finally { Parar $p }
     }
 
+    # transforms deja un aviso 4 s en pantalla: un disparo cuenta solo los avisos que aparecen después de su atajo.
+    # ^+!{F3} no es un atajo de transforms: el disparo que lo pulsa no puede ver ningún aviso.
+    Prueba 'atajo: el aviso del disparo anterior no cuenta para un atajo que no corre' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Clave (Nuevo-Centinela 'desconocida')
+            $res = Disparar $p '^!e' 'atajo' 1500
+            Afirmar (@($res.avisos | Where-Object { $_ -match 'TRANSFORMS_API_KEY' }).Count) "el primer disparo no dejó su aviso (avisos: $($res.avisos -join ' / '))"
+            $res = Disparar $p '^+!{F3}' 'atajo' 1500
+            Igual 0 @($res.avisos).Count "avisos de un atajo que no corre (avisos: $($res.avisos -join ' / '))"
+            Igual 0 (@(Envios).Count) 'envíos'
+            Afirmar-SinCambios $res 'atajo que no corre'
+        } finally { Poner-Clave $claveA; Parar $p }
+    }
+
     Prueba 'atajo: al vencer timeout_s aborta, deja todo como estaba y la invocación siguiente pega' {
         Limpiar-Log
         $p = Arrancar-Transforms $envoltorio
@@ -1720,7 +1974,7 @@ try {
                 if ($c[3]) {
                     $avisos = @($res.avisos | Where-Object { $_ -match 'Anthropic' -and $_ -match 'OpenAI' -and $_ -match 'provider=' })
                     Afirmar $avisos.Count "no apareció el aviso que nombra a los dos proveedores con $($c[0]) (avisos: $($res.avisos -join ' / '))"
-                    # El aviso del caso anterior puede seguir en pantalla: se busca el de este caso por lo que lo distingue.
+                    # Se busca el aviso de este caso por lo que lo distingue.
                     if ($c[3] -eq 'seccion') {
                         $deSeccion = @($avisos | Where-Object { $_.Contains('[anthro]') })
                         Afirmar ($deSeccion.Count -and -not @($deSeccion | Where-Object { $_.Contains('guía') }).Count) "el aviso no nombra la sección [anthro] o manda a la guía (avisos: $($avisos -join ' / '))"
@@ -1782,13 +2036,14 @@ try {
     foreach ($p in $script:procesos) { try { Parar $p } catch { } }
     $env:TRANSFORMS_API_KEY = $envOriginal
     # Lo que el registro de la corrida nombra y ya no es lo que dice queda como está y se avisa. Si algo no se pudo
-    # quitar, el registro queda para que lo quite la corrida siguiente.
+    # quitar, el registro queda para que lo quite la corrida siguiente. En los dos casos la corrida sale 1.
+    $sinQuitar = New-Object Collections.Generic.List[string]
     try {
         $fin = Limpiar-Registro $script:registro
-        foreach ($r in $fin.Dejado) { Write-Warning "No se quitó $r." }
+        foreach ($r in $fin.Dejado) { $sinQuitar.Add("No se quitó $($r.TrimEnd('.')).") }
         Remove-Item -LiteralPath $script:rutaRegistro
         if (-not (Get-ChildItem -LiteralPath $script:dirRegistros -Force)) { Remove-Item -LiteralPath $script:dirRegistros }
-    } catch { Write-Warning "$($_.Exception.Message) El registro $($script:rutaRegistro) queda para la corrida siguiente." }
+    } catch { $sinQuitar.Add("$($_.Exception.Message) El registro $($script:rutaRegistro) queda para la corrida siguiente.") }
     $mutex.ReleaseMutex()
 }
 
@@ -1796,5 +2051,6 @@ $fallas = @($script:resultados | Where-Object { -not $_.Paso })
 Write-Host ''
 Write-Host "$($script:resultados.Count) pruebas, $($script:resultados.Count - $fallas.Count) pasaron, $($fallas.Count) fallaron."
 if ($script:reintentos) { Write-Host "Disparos repetidos porque transforms no pudo copiar la selección: $($script:reintentos)." }
-if ($fallas.Count) { exit 1 }
+foreach ($l in $sinQuitar) { Write-Host "Limpieza: $l" -ForegroundColor Red }
+if ($fallas.Count -or $sinQuitar.Count) { exit 1 }
 exit 0

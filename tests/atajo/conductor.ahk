@@ -4,9 +4,10 @@
 #Include %A_LineFile%\..\..\..\lib\json.ahk
 
 ; Conductor de las pruebas del atajo. Corre en un proceso distinto del de transforms: crea su ventana con un Edit,
-; selecciona el texto, le da el foco, deja un valor de control en el portapapeles y dispara el atajo con entrada de
-; teclado sintética. Después junta lo que quedó: el texto del Edit, si el portapapeles conserva el valor de control
-; (portapapelesIgual, 1 o 0; el contenido del portapapeles no va al resultado) y los avisos de transforms. Al salir,
+; selecciona el texto, le da el foco, deja un valor de control en el portapapeles, espera a que transforms no muestre
+; ningún aviso (sinAvisoPrevio, 1 o 0) y dispara el atajo con entrada de teclado sintética. Después junta lo que quedó:
+; el texto del Edit, si el portapapeles conserva el valor de control (portapapelesIgual, 1 o 0; el contenido del
+; portapapeles no va al resultado) y los avisos que transforms mostró después de pulsar el atajo. Al salir,
 ; también por un error, devuelve al portapapeles lo que tenía cuando arrancó.
 ;
 ; Uso: AutoHotkey64.exe conductor.ahk <plan.json> <resultado.json>
@@ -40,6 +41,9 @@ resultado["foco"] := (WinActive("ahk_id " g.Hwnd) && ControlGetFocus("ahk_id " g
 resultado["seleccion"] := EditGetSelectedText(campo) == plan["texto"] ? 1 : 0
 
 if resultado["activa"] && resultado["foco"] && resultado["seleccion"] {
+    ; transforms deja un aviso 4 s en pantalla: el de un disparo anterior no puede contar como de este.
+    resultado["sinAvisoPrevio"] := Esperar(() => !WinExist("ahk_class tooltips_class32 ahk_pid " plan["pid"]), 6000) ? 1 : 0
+    avisos.Clear()
     antes := Envios()
     SendInput(plan["atajo"])
     switch plan["accion"] {

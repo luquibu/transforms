@@ -69,7 +69,7 @@ class Anthropic {
             throw MalFormada("Anthropic", "content no es una lista")
         resultado := ""
         for bloque in contenido
-            if bloque is Map && bloque.Get("type", "") = "text" {
+            if bloque is Map && bloque.Get("type", "") == "text" {
                 if !bloque.Has("text") || !(bloque["text"] is String)
                     throw MalFormada("Anthropic", "un bloque text sin texto")
                 resultado .= bloque["text"]
@@ -107,11 +107,15 @@ class OpenAI {
         return {url: this.Url, encabezados: encabezados, cuerpo: cuerpo}
     }
 
-    ; Solo se pega una respuesta con status "completed". El texto es la concatenación de las partes output_text de los
-    ; items message de la respuesta final, con phase final_answer o sin phase; no siempre está en output[0].content[0].
+    ; Solo se pega una respuesta con status "completed", escrito así. El texto es la concatenación de las partes
+    ; output_text de los items message de la respuesta final, con phase final_answer o sin phase; no siempre está en
+    ; output[0].content[0].
     ; Un mensaje con otra fase (el comentario intermedio, commentary, o una desconocida) no cuenta. Una parte refusal es
     ; un rechazo. Dejan la respuesta mal formada un output que no es una lista, un mensaje final cuyo content no es una
     ; lista (un string, null o falta) y una parte output_text sin texto (falta, null, vacío o no es un string).
+    ; Los valores de la respuesta (status, el type de un item y de una parte) se comparan exactos: == y switch
+    ; distinguen mayúsculas. status e incomplete_details.reason entran en el aviso como el mensaje del proveedor
+    ; (DetalleDelProveedor).
     static Texto(estado, respuesta) {
         fallaApi := respuesta.Get("error", "")
         if !(fallaApi is Map)
@@ -127,13 +131,13 @@ class OpenAI {
             throw Error("OpenAI: " MotivoHttp(estado) (detalle != "" ? ": " detalle : ""))
         }
         status := respuesta.Get("status", "")
-        if status = "incomplete" {
+        if status == "incomplete" {
             detalles := respuesta.Get("incomplete_details", "")
-            motivo := detalles is Map ? detalles.Get("reason", "") : ""
+            motivo := detalles is Map ? DetalleDelProveedor(detalles.Get("reason", "")) : ""
             throw Error("La respuesta quedó incompleta" (motivo != "" ? " (" motivo ")" : "") "; el texto quedó como estaba.")
         }
-        if status != "completed"
-            throw Error("OpenAI no completó la respuesta (status " status (detalle != "" ? ": " detalle : "") "); el texto quedó como estaba.")
+        if status !== "completed"
+            throw Error("OpenAI no completó la respuesta (status " DetalleDelProveedor(status) (detalle != "" ? ": " detalle : "") "); el texto quedó como estaba.")
         salida := respuesta.Get("output", "")
         if !(salida is Array)
             throw MalFormada("OpenAI", "output no es una lista")
@@ -141,7 +145,7 @@ class OpenAI {
         rechazo := false
         motivoMalFormada := ""
         for item in salida {
-            if !(item is Map && item.Get("type", "") = "message" && this.EsFinal(item))
+            if !(item is Map && item.Get("type", "") == "message" && this.EsFinal(item))
                 continue
             contenido := item.Get("content", "")
             if !(contenido is Array) {
@@ -188,13 +192,17 @@ class OpenAI {
 ; El aviso de una respuesta que no tiene la forma que se espera del proveedor.
 MalFormada(proveedor, motivo) => Error("La respuesta de " proveedor " llegó mal formada (" motivo "); el texto quedó como estaba.")
 
-; El mensaje de error del proveedor tal como entra en el aviso, que es un tooltip: su primera línea, cortada a
-; DETALLE_MAXIMO caracteres. Un mensaje que no es un string no se muestra.
+; Un texto del proveedor (el mensaje de error, status o incomplete_details.reason) tal como entra en el aviso, que es un
+; tooltip: su primera línea, con cada clave que cite enmascarada, cortada a DETALLE_MAXIMO caracteres. Un valor que no
+; es un string no se muestra.
+; Una clave es una tira que empieza con sk-, sin una letra ni un dígito ASCII antes, y sigue con al menos 4 caracteres
+; de [A-Za-z0-9_*.-] (el * y el . son las formas en que un proveedor muestra una clave enmascarada): queda sk-***. Una
+; palabra como task-update no cambia. Es una segunda defensa: con 401 y 403 el aviso no lleva el texto (ClaveRechazada).
 DetalleDelProveedor(mensaje) {
     static DETALLE_MAXIMO := 160
     if !(mensaje is String) || Trim(mensaje, " `t`r`n") = ""
         return ""
-    linea := PrimeraLinea(mensaje)
+    linea := RegExReplace(PrimeraLinea(mensaje), "(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}", "sk-***")
     return StrLen(linea) > DETALLE_MAXIMO ? RTrim(SubStr(linea, 1, DETALLE_MAXIMO - 1)) "…" : linea
 }
 

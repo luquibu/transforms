@@ -3,8 +3,9 @@
 Corre los casos de tests\casos contra la API del proveedor configurado (Anthropic u OpenAI) con la misma configuración que transforms.ahk
 (config.ini fusionado con config.local.ini) y guarda cada salida en tests\salidas\<prompt>\ para revisarla. Como el atajo,
 solo acepta una respuesta que el atajo pegaría: de las otras (cortada, rechazada, incompleta, sin texto o mal formada) no
-guarda nada, no hace la segunda pasada y escribe debajo de la tabla el aviso del atajo. No sigue redirecciones, y un error
-HTTP o una redirección cortan la corrida con el aviso del atajo, sin el mensaje del proveedor con 401 y 403.
+guarda nada, no hace la segunda pasada y escribe debajo de la tabla el aviso del atajo. No sigue redirecciones, y una
+respuesta que no es 200 corta la corrida con el aviso del atajo, sin el mensaje del proveedor con 401 y 403. El texto de
+cada caso va como lo manda el atajo, con los CRLF cambiados por LF. Si ningún caso coincide, lo dice y sale con error.
 
 .PARAMETER Solo
 Nombre del prompt (por ejemplo pulir-espanol) para correr solo sus casos.
@@ -69,6 +70,7 @@ if (Test-Path $rutaLocal) {
     }
 }
 $comun = Get-Content (Join-Path $raiz 'prompts\_comun.md') -Raw -Encoding utf8
+$blancosPrompt = [char[]]" `t`r`n"
 
 function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
     if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }
@@ -142,7 +144,7 @@ function Armar-Pedido([hashtable]$cfg, [string]$sistema, [string]$texto) {
             @{ Uri = 'https://api.openai.com/v1/responses'; Encabezados = @{ Authorization = "Bearer $clave" }; Cuerpo = $cuerpo }
         }
     }
-    # Invoke-RestMethod lee -TimeoutSec 0 como sin límite; el máximo es el de transforms (milisegundos en 32 bits).
+    # El máximo es el de transforms (milisegundos en 32 bits), que también es el plazo más largo que admite HttpClient.
     $pedido.TimeoutSec = Entero-Positivo $cfg 'timeout_s' 2147483
     $pedido
 }
@@ -158,6 +160,10 @@ function Campo($o, [string]$n) {
     , $o.$n
 }
 
+# Los valores de la respuesta se comparan exactos, como con == de AutoHotkey: un valor que no es un string no es igual
+# a ninguno.
+function Es-Valor($v, [string]$s) { $v -is [string] -and $v -ceq $s }
+
 function Primera-Linea([string]$s) {
     $t = $s.Trim([char[]]" `t`r`n")
     $i = $t.IndexOfAny([char[]]"`r`n")
@@ -165,9 +171,11 @@ function Primera-Linea([string]$s) {
     $t.Trim([char[]]" `t")
 }
 
+# Enmascara cada clave citada como DetalleDelProveedor: sk- sin una letra ni un dígito ASCII antes, seguido de al menos
+# 4 caracteres de [A-Za-z0-9_*.-], queda sk-***.
 function Detalle-DelProveedor($mensaje) {
     if (-not ($mensaje -is [string]) -or $mensaje.Trim([char[]]" `t`r`n") -eq '') { return '' }
-    $linea = Primera-Linea $mensaje
+    $linea = (Primera-Linea $mensaje) -creplace '(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}', 'sk-***'
     if ($linea.Length -gt 160) { $linea = $linea.Substring(0, 159).TrimEnd([char[]]" `t") + [char]0x2026 }
     $linea
 }
@@ -218,7 +226,7 @@ function Aceptar-Anthropic($r) {
     if (-not ($contenido -is [array])) { return $null, (Mal-Formada 'Anthropic' 'content no es una lista') }
     $texto = ''
     foreach ($bloque in $contenido) {
-        if ((Es-Objeto $bloque) -and "$(Campo $bloque 'type')" -eq 'text') {
+        if ((Es-Objeto $bloque) -and (Es-Valor (Campo $bloque 'type') 'text')) {
             if (-not (Tiene $bloque 'text') -or -not ((Campo $bloque 'text') -is [string])) { return $null, (Mal-Formada 'Anthropic' 'un bloque text sin texto') }
             $texto += Campo $bloque 'text'
         }
@@ -227,24 +235,25 @@ function Aceptar-Anthropic($r) {
     $texto, ''
 }
 
-# Solo una respuesta con status completed. El texto son las partes output_text de los mensajes de la respuesta final
-# (phase final_answer o sin phase).
+# Solo una respuesta con status completed, escrito así. El texto son las partes output_text de los mensajes de la
+# respuesta final (phase final_answer o sin phase). status e incomplete_details.reason entran en el aviso como el
+# mensaje del proveedor.
 function Aceptar-OpenAI($r) {
-    $status = "$(Campo $r 'status')"
-    if ($status -eq 'incomplete') {
-        $motivo = "$(Campo (Campo $r 'incomplete_details') 'reason')"
+    $status = Campo $r 'status'
+    if (Es-Valor $status 'incomplete') {
+        $motivo = Detalle-DelProveedor (Campo (Campo $r 'incomplete_details') 'reason')
         return $null, "La respuesta quedó incompleta$(if ($motivo) { " ($motivo)" }); el texto quedó como estaba."
     }
-    if ($status -ne 'completed') {
+    if (-not (Es-Valor $status 'completed')) {
         $detalle = Detalle-DelProveedor (Campo (Campo $r 'error') 'message')
-        return $null, "OpenAI no completó la respuesta (status $status$(if ($detalle) { ": $detalle" })); el texto quedó como estaba."
+        return $null, "OpenAI no completó la respuesta (status $(Detalle-DelProveedor $status)$(if ($detalle) { ": $detalle" })); el texto quedó como estaba."
     }
     $salida = Campo $r 'output'
     if (-not ($salida -is [array])) { return $null, (Mal-Formada 'OpenAI' 'output no es una lista') }
     $texto = ''; $rechazo = $false; $malFormada = ''
     foreach ($item in $salida) {
         $fase = Campo $item 'phase'
-        if (-not ((Es-Objeto $item) -and "$(Campo $item 'type')" -eq 'message' -and $fase -is [string] -and ($fase -ceq '' -or $fase -ceq 'final_answer'))) { continue }
+        if (-not ((Es-Objeto $item) -and (Es-Valor (Campo $item 'type') 'message') -and $fase -is [string] -and ($fase -ceq '' -or $fase -ceq 'final_answer'))) { continue }
         $contenido = Campo $item 'content'
         if (-not ($contenido -is [array])) { $malFormada = 'un mensaje cuyo content no es una lista'; continue }
         foreach ($parte in $contenido) {
@@ -280,8 +289,8 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
         }
         'openai' {
             $texto, $motivo = Aceptar-OpenAI $r
-            $stop = $r.status
-            if ($r.status -eq 'incomplete') { $stop = "incomplete ($($r.incomplete_details.reason))" }
+            $stop = Detalle-DelProveedor (Campo $r 'status')
+            if (Es-Valor (Campo $r 'status') 'incomplete') { $stop = "incomplete ($(Detalle-DelProveedor (Campo (Campo $r 'incomplete_details') 'reason')))" }
             [pscustomobject]@{
                 Texto     = $texto
                 Motivo    = $motivo
@@ -295,18 +304,29 @@ function Leer-Respuesta([hashtable]$cfg, $r) {
     }
 }
 
-# El motivo de un envío que no trajo una respuesta 2xx. Invoke-RestMethod no sigue redirecciones (-MaximumRedirection
-# 0): Windows PowerShell reenviaría x-api-key al host que nombra la redirección. Windows PowerShell avisa la redirección
-# con el error MaximumRedirectExceeded, sin el estado; PowerShell 7, con un error que trae la respuesta 3xx. Un error
-# HTTP trae el cuerpo del proveedor en ErrorDetails: el motivo es el del atajo.
-function Motivo-DeFalla([hashtable]$cfg, $falla) {
-    if ($falla.FullyQualifiedErrorId -like 'MaximumRedirectExceeded,*') { return 'La API respondió con una redirección, que no se sigue.' }
-    $estado = 0
-    $respuestaHttp = $falla.Exception.Response
-    if ($null -ne $respuestaHttp -and $null -ne $respuestaHttp.StatusCode) { $estado = [int]$respuestaHttp.StatusCode }
-    if ($estado -eq 0) { return "No se pudo conectar con la API: $(Primera-Linea $falla.Exception.Message)" }
-    $cuerpo = if ($falla.ErrorDetails) { $falla.ErrorDetails.Message } else { '' }
-    Motivo-DeEstado $cfg $estado $cuerpo
+# Envía el pedido y devuelve @{Estado; Bytes} de la respuesta, sea cual sea el estado; lanza solo si no llegó respuesta.
+# No sigue redirecciones: reenviarían x-api-key al host que nombra la redirección. Los bytes se decodifican afuera como
+# UTF-8, como Utf8Text de lib\pedido.ahk: Invoke-RestMethod de Windows PowerShell lee como Latin-1 un application/json
+# sin charset. tests\correr-pruebas.ps1 define su propio Enviar-Http antes de correr este script, para no usar la red;
+# el de acá se define solo si no hay otro.
+if (-not (Test-Path Function:\Enviar-Http)) {
+    function Enviar-Http([string]$Uri, [hashtable]$Encabezados, [byte[]]$Cuerpo, [int]$TimeoutSec) {
+        Add-Type -AssemblyName System.Net.Http
+        $manejador = New-Object Net.Http.HttpClientHandler
+        $manejador.AllowAutoRedirect = $false
+        $cliente = New-Object Net.Http.HttpClient($manejador)
+        try {
+            $cliente.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+            $mensaje = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Post, $Uri)
+            $mensaje.Headers.ExpectContinue = $false
+            foreach ($n in $Encabezados.Keys) { [void]$mensaje.Headers.TryAddWithoutValidation($n, [string]$Encabezados[$n]) }
+            $mensaje.Content = New-Object Net.Http.ByteArrayContent(, $Cuerpo)
+            $mensaje.Content.Headers.ContentType = [Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
+            $respuesta = $cliente.SendAsync($mensaje).GetAwaiter().GetResult()
+            try { @{ Estado = [int]$respuesta.StatusCode; Bytes = $respuesta.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult() } }
+            finally { $respuesta.Dispose() }
+        } finally { $cliente.Dispose() }
+    }
 }
 
 function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
@@ -320,26 +340,30 @@ function Invocar([hashtable]$cfg, [string]$sistema, [string]$texto) {
     }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     $falla = $null
-    try {
-        $r = Invoke-RestMethod -Method Post -Uri $pedido.Uri -Headers $pedido.Encabezados -MaximumRedirection 0 -ErrorAction Stop `
-            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($cuerpo)) -TimeoutSec $pedido.TimeoutSec
-    } catch { $falla = $_ }
-    # Se lanza fuera del catch y solo con el motivo: el error de Invoke-RestMethod, que imprimiría el cuerpo del
-    # proveedor, no llega a la consola.
-    if ($falla) { throw (Motivo-DeFalla $cfg $falla) }
+    try { $http = Enviar-Http $pedido.Uri $pedido.Encabezados ([Text.Encoding]::UTF8.GetBytes($cuerpo)) $pedido.TimeoutSec }
+    catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; $falla = "No se pudo conectar con la API: $(Primera-Linea $e.Message)" }
+    # Se lanza fuera del catch y solo con el motivo.
+    if ($falla) { throw $falla }
     $reloj.Stop()
+    $leido = (New-Object Text.UTF8Encoding $false).GetString([byte[]]$http.Bytes)
+    # Como en Pedir, solo un 200 se lee como respuesta; con otro estado la corrida se corta con el aviso del atajo.
+    if ($http.Estado -ne 200) { throw (Motivo-DeEstado $cfg $http.Estado $leido) }
+    $r = $null
+    try { $r = $leido | ConvertFrom-Json } catch { }
     $respuesta = Leer-Respuesta $cfg $r
     $respuesta | Add-Member Ms $reloj.ElapsedMilliseconds
     $respuesta
 }
 
+$corridos = 0
 $resumen = foreach ($nombre in $ini.Keys | Where-Object { $_ -ne 'general' }) {
     $cfg = $ini.general.Clone(); foreach ($k in $ini[$nombre].Keys) { $cfg[$k] = $ini[$nombre][$k] }
     $prompt = [IO.Path]::GetFileNameWithoutExtension($cfg.prompt)
     if ($Solo -and $prompt -ne $Solo) { continue }
     $carpetaCasos = Join-Path $Casos $prompt
     if (-not (Test-Path $carpetaCasos)) { continue }
-    $sistema = $comun.TrimEnd() + "`n`n" + (Get-Content (Join-Path $raiz "prompts\$($cfg.prompt)") -Raw -Encoding utf8).Trim()
+    # Recorta como LeerTransforms: solo espacios, tabulaciones, retornos de carro y saltos de línea.
+    $sistema = $comun.TrimEnd($blancosPrompt) + "`n`n" + (Get-Content (Join-Path $raiz "prompts\$($cfg.prompt)") -Raw -Encoding utf8).Trim($blancosPrompt)
     $salidas = Join-Path $PSScriptRoot "salidas\$prompt"
     New-Item -ItemType Directory -Force $salidas | Out-Null
     foreach ($caso in Get-ChildItem $carpetaCasos -Filter *.txt) {
@@ -348,7 +372,9 @@ $resumen = foreach ($nombre in $ini.Keys | Where-Object { $_ -ne 'general' }) {
         $archivo = Join-Path $salidas $caso.Name
         $archivo2 = Join-Path $salidas ($caso.BaseName + '.2.txt')
         Remove-Item -LiteralPath $archivo, $archivo2 -ErrorAction SilentlyContinue
-        $r = Invocar $cfg $sistema (Get-Content $caso.FullName -Raw -Encoding utf8)
+        $corridos++
+        # El atajo cambia los CRLF de la selección por LF antes de mandarla.
+        $r = Invocar $cfg $sistema ((Get-Content $caso.FullName -Raw -Encoding utf8).Replace("`r`n", "`n"))
         if ($null -ne $r.Texto) { Set-Content $archivo $r.Texto -Encoding utf8 -NoNewline }
         $fila = [ordered]@{ Prompt = $prompt; Caso = $caso.BaseName; Modelo = $cfg.model; Effort = $cfg.effort; Thinking = $cfg.thinking
             Stop = $r.Stop; Ms = $r.Ms; CacheLee = $r.CacheLee; CacheGrab = $r.CacheGrab; Entrada = $r.Entrada; Salida = $r.Salida }
@@ -365,6 +391,9 @@ $resumen = foreach ($nombre in $ini.Keys | Where-Object { $_ -ne 'general' }) {
         }
         [pscustomobject]$fila
     }
+}
+if (-not $corridos) {
+    throw "Ningún caso coincide$(if ($Solo) { " con -Solo $Solo" }): no hay archivos .txt en una subcarpeta <prompt>\ de $Casos para los prompts de la configuración; no se envió nada."
 }
 # Format-Table descarta las columnas que no entran en el ancho de la consola: el motivo de cada fila sin guardar va
 # debajo de la tabla, en una línea propia.
