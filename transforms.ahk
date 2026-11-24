@@ -106,10 +106,12 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     ToolTip(cfg.Get("label", cfg["transform"]) "… (Esc cancela)")
     Hotkey("Esc", Cancelar, "On")
     EscActivo := true
+    ; Un Esc que ya se atendió gana también si Pedir terminó con otra falla: Pedir sale del ciclo en cuanto la respuesta
+    ; está lista, sin volver a mirar Cancelado, y esa respuesta puede ser un error del proveedor.
     try
         resultado := Pedir(cfg, clave, texto)
     catch as e
-        return e.Message
+        return Cancelado ? "Cancelado; el texto quedó como estaba." : e.Message
     ToolTip()
 
     ; El modelo no conserva los espacios y saltos de línea de los bordes; se reponen los de la selección.
@@ -138,13 +140,14 @@ CopiarYPegar(cfg, clave, &quedaResultado) {
     try {
         if Cancelado
             return "Cancelado; el texto quedó como estaba."
-        ; La segunda copia puede tardar hasta ESPERA_COPIA_MS: si mientras tanto cambiaste de ventana, Ctrl+V iría a la
-        ; otra. No se la vuelve a traer.
-        if motivo = "" && !WinActive(ventana)
-            motivo := "Cambiaste de ventana: el resultado quedó en el portapapeles."
         try Hotkey("Esc", "Off")
         EscActivo := false
         A_Clipboard := resultado
+        ; La segunda copia puede tardar hasta ESPERA_COPIA_MS, y escribir el portapapeles hasta un segundo si otro
+        ; programa lo tiene tomado: si mientras tanto cambiaste de ventana, Ctrl+V iría a la otra. La ventana se mira
+        ; justo antes de pegar y, si cambió, ese es el aviso aunque hubiera otro motivo. No se la vuelve a traer.
+        if !WinActive(ventana)
+            motivo := "Cambiaste de ventana: el resultado quedó en el portapapeles."
         if motivo != "" {
             quedaResultado := true
             return motivo

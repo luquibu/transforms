@@ -448,7 +448,8 @@ function Arrancar-Transforms([string]$script, [hashtable]$entorno) {
     Remove-Item (Join-Path $prueba 'listo') -ErrorAction SilentlyContinue
     # El error que registró una instancia anterior ya hizo fallar su prueba (Cerrar-Transforms).
     Remove-Item (Join-Path $prueba 'errores.log') -ErrorAction SilentlyContinue
-    $e = @{ TRANSFORMS_PRUEBA_DIR = $prueba }
+    # Con TRANSFORMS_PRUEBA_PID el envoltorio termina solo si esta corrida termina (se cierra su consola).
+    $e = @{ TRANSFORMS_PRUEBA_DIR = $prueba; TRANSFORMS_PRUEBA_PID = [string]$PID }
     if ($entorno) { foreach ($n in $entorno.Keys) { $e[$n] = $entorno[$n] } }
     $p = [Diagnostics.Process]::Start((Info-Proceso @($script, $marcaProceso) $e $false))
     Anotar-Proceso $p
@@ -474,8 +475,9 @@ function Cerrar-Transforms([Diagnostics.Process]$p) {
     if ($null -ne $texto) { throw "transforms registró un error: $texto" }
 }
 
-function Poner-Respuesta([int]$estado, $cuerpo, [int]$pendiente = 0, [int]$demora = 0) {
-    $control = @{ estado = $estado; cuerpo = ($cuerpo | ConvertTo-Json -Depth 20 -Compress); pendiente = $pendiente; demora = $demora } | ConvertTo-Json -Compress
+function Poner-Respuesta([int]$estado, $cuerpo, [int]$pendiente = 0, [int]$demora = 0, [int]$hastaCancelar = 0) {
+    $control = @{ estado = $estado; cuerpo = ($cuerpo | ConvertTo-Json -Depth 20 -Compress); pendiente = $pendiente; demora = $demora
+        hastaCancelar = $hastaCancelar } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $prueba 'control.json'), $control, (New-Object Text.UTF8Encoding $false))
 }
 
@@ -495,6 +497,8 @@ function Envios() { @(Eventos | Where-Object evento -eq 'envio') }
 function Limpiar-Log() { Remove-Item (Join-Path $prueba 'envios.log') -ErrorAction SilentlyContinue }
 
 $script:textoAtajo = 'texto de prueba del atajo'
+# Un valor inventado con forma de clave de OpenAI, para las pruebas del enmascarado: no es una clave de nadie.
+$claveInventada = 'sk-proj-ValorInventadoParaLaPrueba0123'
 $script:control = 'valor de control del portapapeles'
 $script:reintentos = 0
 
@@ -507,7 +511,7 @@ function Disparar([Diagnostics.Process]$transforms, [string]$atajo, [string]$acc
     for ($intento = 1; ; $intento++) {
         $script:control = 'control-' + (Aleatorio)
         $datos = @{ atajo = $atajo; atajo2 = $atajo2; texto = $textoAtajo; portapapeles = $control; accion = $accion
-            log = (Join-Path $prueba 'envios.log'); pid = $transforms.Id; esperaMs = $esperaMs }
+            log = (Join-Path $prueba 'envios.log'); pid = $transforms.Id; pidCorrida = $PID; esperaMs = $esperaMs }
         foreach ($n in $extra.Keys) { $datos[$n] = $extra[$n] }
         $plan = $datos | ConvertTo-Json
         $rutaPlan = Join-Path $prueba 'plan.json'
@@ -1695,6 +1699,23 @@ try {
         } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
+    # Una clave pegada por error como valor de una opción no se muestra: la entrada sin red y probar.ps1 la enmascaran
+    # como sk-***, igual que el aviso del atajo.
+    Prueba 'sin red y probar.ps1: un valor de la configuración con forma de clave entra enmascarado en el motivo' {
+        try {
+            Escribir-LocalDelCheckout "[general]`r`nprovider=$claveInventada`r`n"
+            $sinRed = Pedido-SinRed 'pulir'
+            Igual 3 $sinRed.Codigo 'código de la entrada sin red'
+            Afirmar ($sinRed.Errores.Contains('provider=sk-*** (se admite anthropic, openai)')) "la entrada sin red no enmascara el valor: $($sinRed.Errores)"
+            Afirmar (-not ($sinRed.Salida + $sinRed.Errores).Contains('Inventad')) 'la entrada sin red muestra la clave'
+            $capturasDePrueba.Clear()
+            $fallo = $null
+            try { & $probar -Solo pulir-espanol -Casos $casosCorto | Out-Null } catch { $fallo = $_.Exception.Message }
+            Igual 0 $capturasDePrueba.Count 'envíos de probar.ps1'
+            Afirmar ($fallo -and $fallo.Contains('provider=sk-***') -and -not $fallo.Contains('Inventad')) "probar.ps1 no enmascara el valor: $fallo"
+        } finally { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
     # Dos claves pegadas sin separación: cada comienzo que nombra el tipo de clave va como segunda clave y, cuando la
     # primera sería entonces de un proveedor, también en el orden inverso. Provider es el de la primera clave.
     $clavesPegadas = @(@{ Que = 'clave de OpenAI seguida sin separación de una de Anthropic'; Provider = 'openai'; Registro = $claveO + $claveA; Archivo = 'sk-xsk-ant-x' })
@@ -1809,7 +1830,7 @@ try {
         $rutaPlan = Join-Path $temporal 'plan-portapapeles.json'
         $rutaResultado = Join-Path $temporal 'resultado-portapapeles.json'
         $plan = @{ atajo = '{Shift}'; atajo2 = ''; texto = $textoAtajo; portapapeles = $control; accion = 'plazo'
-            log = (Join-Path $temporal 'sin-envios.log'); pid = $PID; esperaMs = 200 } | ConvertTo-Json
+            log = (Join-Path $temporal 'sin-envios.log'); pid = $PID; pidCorrida = $PID; esperaMs = 200 } | ConvertTo-Json
         [IO.File]::WriteAllText($rutaPlan, $plan, (New-Object Text.UTF8Encoding $false))
         $r = Correr-Ahk @($envoltura, (Join-Path $PSScriptRoot 'atajo\conductor.ahk'), $rutaPlan, $rutaResultado, $antes)
         Igual 0 $r.Codigo "código de la envoltura ($($r.Errores))"
@@ -1831,7 +1852,8 @@ try {
         $original = 'Http := ComObject("WinHttp.WinHttpRequest.5.1")'
         Afirmar ($fuente.Contains($original)) "transforms.ahk de $commitBase no crea el objeto WinHttp como se esperaba"
         $fuente = $fuente.Replace($original, 'Http := TransportePrueba()')
-        $fuente += "`r`n#Include $(Join-Path $PSScriptRoot 'atajo\transporte-prueba.ahk')`r`nFileAppend(`"listo`", EnvGet(`"TRANSFORMS_PRUEBA_DIR`") `"\listo`", `"UTF-8-RAW`")`r`n"
+        # Como el envoltorio, la copia termina sola si esta corrida termina.
+        $fuente += "`r`n#Include $(Join-Path $PSScriptRoot 'atajo\transporte-prueba.ahk')`r`nSetTimer(() => ProcessExist(EnvGet(`"TRANSFORMS_PRUEBA_PID`")) || ExitApp(8), 500)`r`nFileAppend(`"listo`", EnvGet(`"TRANSFORMS_PRUEBA_DIR`") `"\listo`", `"UTF-8-RAW`")`r`n"
         [IO.File]::WriteAllText($ruta, $fuente, (New-Object Text.UTF8Encoding $false))
         Limpiar-Log
         $p = Arrancar-Transforms $ruta
@@ -2027,6 +2049,68 @@ try {
             Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado'
             Afirmar-Aviso $res 'Cambiaste de ventana: el resultado quedó en el portapapeles.' 'cambio de ventana en la segunda copia'
         } finally { Cerrar-Transforms $p }
+    }
+
+    # Si además de cambiar de ventana la segunda copia no trajo texto, el aviso es el de la ventana: es lo que la
+    # persona tiene que saber para no buscar el texto pegado en la otra.
+    Prueba 'atajo: si la segunda copia no trae texto y cambiás de ventana, avisa el cambio de ventana' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            $res = Disparar $p '^!e' 'ventanaEnSegundaCopia' 2500 '' @{ sinCopia = 1; portapapelesEsperado = 'RESULTADO DE PRUEBA' }
+            Igual 1 $res.otraActiva 'la otra ventana llegó a estar activa'
+            Igual $textoAtajo $res.textoFinal 'texto de la ventana de la selección'
+            Igual 'texto de la otra ventana' $res.textoOtra 'texto de la otra ventana'
+            Igual 1 $res.portapapelesEsperado 'portapapeles con el resultado'
+            Afirmar-Aviso $res 'Cambiaste de ventana: el resultado quedó en el portapapeles.' 'segunda copia sin texto y cambio de ventana'
+        } finally { Cerrar-Transforms $p }
+    }
+
+    # Esc va antes que todo: con Esc y después un cambio de ventana durante la segunda copia, el aviso es el de cancelar
+    # y el portapapeles vuelve al valor de control.
+    Prueba 'atajo: Esc y un cambio de ventana durante la segunda copia cancelan sin pegar' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic)
+            $res = Disparar $p '^!e' 'ventanaEnSegundaCopia' 2000 '' @{ escAntes = 1 }
+            Igual 1 $res.otraActiva 'la otra ventana llegó a estar activa'
+            Igual 'texto de la otra ventana' $res.textoOtra 'texto de la otra ventana'
+            Afirmar-SinCambios $res 'Esc y cambio de ventana'
+            Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc y cambio de ventana'
+        } finally { Cerrar-Transforms $p }
+    }
+
+    # Esc que transforms atiende entre dos consultas de Pedir cancela, aunque en la consulta siguiente llegue una
+    # respuesta que es un error del proveedor (cortada por max_tokens). El transporte deja la respuesta lista recién
+    # cuando Cancelado está en true.
+    Prueba 'atajo: Esc antes de una respuesta cortada por max_tokens avisa que se canceló' {
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            Poner-Respuesta 200 (Respuesta-Anthropic 'cortado' 'max_tokens') 0 0 1
+            $res = Disparar $p '^!e' 'esc' 4000 '' @{ escPropio = 1 }
+            Igual 1 (@(Envios).Count) 'envíos'
+            Afirmar-SinCambios $res 'Esc antes de max_tokens'
+            Afirmar-Aviso $res 'Cancelado; el texto quedó como estaba.' 'Esc antes de max_tokens'
+            Afirmar (-not @($res.avisos | Where-Object { $_.Contains('max_tokens') }).Count) "apareció el aviso de max_tokens después de Esc (avisos: $($res.avisos -join ' / '))"
+            Igual 1 $res.escRecibido 'Esc en la ventana del conductor después de cancelar'
+        } finally { Cerrar-Transforms $p }
+    }
+
+    # Una clave pegada por error como valor de una opción no se muestra: el aviso la enmascara como sk-***.
+    Prueba 'atajo: un valor de la configuración con forma de clave se avisa enmascarado' {
+        Escribir-LocalDelCheckout "[general]`r`nprovider=$claveInventada`r`n"
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            $res = Disparar $p '^!e' 'atajo' 1500
+            Igual 0 (@(Envios).Count) 'envíos'
+            Afirmar-SinCambios $res 'provider con forma de clave'
+            Afirmar-Aviso $res 'Valor no válido en la configuración: provider=sk-*** (se admite anthropic, openai); no se envió nada.' 'provider con forma de clave'
+            Afirmar (-not @($res.avisos | Where-Object { $_.Contains('Inventad') }).Count) "el aviso muestra la clave (avisos: $($res.avisos -join ' / '))"
+        } finally { Cerrar-Transforms $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
     # Después de pegar, transforms espera ESPERA_PEGADO_MS antes de devolver el portapapeles: otro atajo en ese momento

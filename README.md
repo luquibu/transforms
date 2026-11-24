@@ -55,7 +55,7 @@ Claves de `[general]`, que cualquier transform puede pisar:
 | `max_tokens` | número entero positivo | `max_tokens` con Anthropic y `max_output_tokens` con OpenAI. Lo que el modelo razona cuenta dentro de este límite. |
 | `timeout_s` | segundos, número entero positivo | Cuánto espera la respuesta antes de cancelar. |
 
-Con un valor de `provider` que no está en la lista, de `thinking` o `fallbacks` con Anthropic, un `max_tokens` o `timeout_s` que no es un número entero positivo, o un `model` o `effort` vacío, el atajo avisa nombrando la clave y el valor y no envía nada; si falta `model`, `effort`, `max_tokens` o `timeout_s`, avisa cuál falta. Si la API rechaza la combinación de modelo y valores, el atajo muestra su mensaje.
+Con un valor de `provider` que no está en la lista, de `thinking` o `fallbacks` con Anthropic, un `max_tokens` o `timeout_s` que no es un número entero positivo, o un `model` o `effort` vacío, el atajo avisa nombrando la clave y el valor (un valor con forma de clave de API, pegado por error, se muestra como `sk-***`) y no envía nada; si falta `model`, `effort`, `max_tokens` o `timeout_s`, avisa cuál falta. Si la API rechaza la combinación de modelo y valores, el atajo muestra su mensaje.
 
 La guía "Corregir y transformar texto con transforms" de Agentic Manager deja elegir el modelo y el nivel de razonamiento, y escribe la elección en `[general]` de `config.local.ini`: cambia los valores generales, y un transform con valores propios en esas claves los conserva. Los niveles se traducen así (límites iniciales, que se ajustan con pedidos reales):
 

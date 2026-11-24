@@ -127,7 +127,8 @@ EnteroPositivo(cfg, clave, maximo := 2147483647) {
     return Integer(valor)
 }
 
-; admitidos es la lista o el Map de los valores admitidos, o un texto que los describe.
+; admitidos es la lista o el Map de los valores admitidos, o un texto que los describe. El valor entra enmascarado
+; (EnmascararClaves): una clave pegada por error como valor de una opción no se muestra.
 ValorInvalido(clave, valor, admitidos) {
     lista := ""
     if IsObject(admitidos) {
@@ -135,7 +136,7 @@ ValorInvalido(clave, valor, admitidos) {
             lista .= (A_Index = 1 ? "" : ", ") (admitidos is Map ? a : b)
     } else
         lista := admitidos
-    return Error("Valor no válido en la configuración: " clave "=" valor " (se admite " lista "); no se envió nada.")
+    return Error("Valor no válido en la configuración: " clave "=" EnmascararClaves(valor) " (se admite " lista "); no se envió nada.")
 }
 
 MotivoHttp(estado) {

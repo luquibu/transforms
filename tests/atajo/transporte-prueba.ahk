@@ -6,7 +6,9 @@
 ; La respuesta sale de <carpeta>\control.json, que se lee en cada envío: {"estado": 200, "cuerpo": "<json>",
 ; "pendiente": 0, "demora": 0}. Con "pendiente": 1 el pedido no termina hasta que lo aborten, y Abort agrega
 ; {"evento": "abort"}. Con "demora": <ms> la respuesta, ya lista, agrega {"evento": "respuesta"} y tarda esos ms más en
-; llegar: el conductor actúa en ese momento (cambia la selección, pulsa Esc, toma el portapapeles).
+; llegar: el conductor actúa en ese momento (cambia la selección, pulsa Esc, toma el portapapeles). Con
+; "hastaCancelar": 1 la respuesta queda lista recién cuando Cancelado (lib\pedido.ahk) está en true, es decir en la
+; primera consulta de Pedir después de que transforms atendió Esc.
 ; Cada envío registra también redirecciones: 1 o 0 según el último valor de Option[6] (WinHttpRequestOption_EnableRedirects),
 ; o "sin fijar" si nadie lo fijó.
 ; La carpeta es la de TRANSFORMS_PRUEBA_DIR, o la que recibe el constructor junto con una respuesta fija.
@@ -49,6 +51,7 @@ class TransportePrueba {
         this.respuesta := control["cuerpo"]
         this.pendiente := control.Get("pendiente", 0)
         this.demora := control.Get("demora", 0)
+        this.hastaCancelar := control.Get("hastaCancelar", 0)
         this.envios++
         this.ultimo := Map("evento", "envio", "metodo", this.metodo, "url", this.url, "encabezados", this.encabezados,
             "cuerpo", Utf8Text(cuerpo), "redirecciones", this.Redirecciones)
@@ -56,6 +59,11 @@ class TransportePrueba {
     }
 
     WaitForResponse(segundos) {
+        if this.hastaCancelar {
+            if !Cancelado
+                return false
+            this.hastaCancelar := 0
+        }
         if !this.pendiente && this.demora > 0 {
             demora := this.demora
             this.demora := 0

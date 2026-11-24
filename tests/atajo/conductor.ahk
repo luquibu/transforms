@@ -12,7 +12,8 @@
 ;
 ; Uso: AutoHotkey64.exe conductor.ahk <plan.json> <resultado.json>
 ; El plan trae: atajo, texto, portapapeles, accion, log (envios.log del transporte de prueba), pid (de transforms),
-; esperaMs y, para la acción "ocupado", atajo2. Acciones:
+; pidCorrida (de correr-pruebas.ps1: si ese proceso termina, el conductor también), esperaMs y, para la acción
+; "ocupado", atajo2. Acciones:
 ;   atajo    dispara y espera a que el texto cambie (y 800 ms más) o a que pasen esperaMs.
 ;   esc      dispara, espera el envío y pulsa Esc.
 ;   ocupado  dispara, espera el envío, dispara atajo2 y cuenta los envíos nuevos; después pulsa Esc.
@@ -27,8 +28,10 @@
 ;                      el portapapeles el texto seleccionado, o plan["copiaDistinta"] si el plan lo trae. Después espera
 ;                      esperaMs.
 ;   ventanaEnSegundaCopia  como escEnSegundaCopia, pero en lugar de pulsar Esc activa otra ventana del conductor, con
-;                      su propio Edit, y después hace la copia. El resultado trae textoOtra (el texto de ese Edit al
-;                      final) y otraActiva (1 si llegó a estar activa).
+;                      su propio Edit, y después hace la copia. Con plan["escAntes"] pulsa Esc antes de activar la otra
+;                      ventana; con plan["sinCopia"] no deja nada en el portapapeles, como una selección vacía. El
+;                      resultado trae textoOtra (el texto de ese Edit al final) y otraActiva (1 si llegó a estar
+;                      activa).
 ;   segundoAlPegar     dispara, espera a que el texto cambie y dispara atajo2 enseguida; después espera esperaMs.
 ;   consola            en lugar del Edit usa la consola de título plan["tituloConsola"], que abre y cierra
 ;                      correr-pruebas.ps1: selecciona todo con Ctrl+A, dispara y espera esperaMs. textoFinal queda
@@ -46,6 +49,8 @@ OnExit((*) => (A_Clipboard := portapapelesInicial, 0))
 OnError((e, *) => (FileAppend("Error en el conductor: " e.Message " (línea " e.Line ")`n", "**", "UTF-8-RAW"), ExitApp(9), 1))
 
 plan := Json.Load(FileRead(A_Args[1], "UTF-8"))
+; Si la corrida se corta (se cierra su consola), el conductor no sigue mandando teclas.
+SetTimer(() => ProcessExist(plan["pidCorrida"]) || ExitApp(8), 500)
 resultado := Map("avisos", [])
 avisos := Map()
 
@@ -176,12 +181,18 @@ Ventana() {
 
     VentanaYCopia() {
         seleccionado := EditGetSelectedText(campo)
+        if plan.Get("escAntes", 0) {
+            SendInput("{Esc}")
+            estado.escEnviado := true
+            Sleep(150)
+        }
         otra.Show()
         WinActivate("ahk_id " otra.Hwnd)
         estado.otraActiva := WinWaitActive("ahk_id " otra.Hwnd, , 2) ? true : false
         campoOtra.Focus()
         Sleep(150)
-        A_Clipboard := seleccionado
+        if !plan.Get("sinCopia", 0)
+            A_Clipboard := seleccionado
     }
 
     CopiaLenta(wParam, lParam, msg, hwnd) {

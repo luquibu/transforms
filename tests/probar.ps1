@@ -73,9 +73,14 @@ if (Test-Path $rutaLocal) {
 $comun = Get-Content (Join-Path $raiz 'prompts\_comun.md') -Raw -Encoding utf8
 $blancosPrompt = [char[]]" `t`r`n"
 
+# Como EnmascararClaves de lib\proveedores.ahk: sk- sin una letra ni un dígito ASCII antes, seguido de al menos 4
+# caracteres de [A-Za-z0-9_*.-], queda sk-***. Un valor de la configuración y un texto del proveedor entran así en el
+# motivo.
+function Enmascarar-Claves([string]$texto) { $texto -creplace '(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}', 'sk-***' }
+
 function Valor-De([hashtable]$cfg, [string]$nombre, [string[]]$admitidos) {
     if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }
-    if ($admitidos -cnotcontains $cfg[$nombre]) { throw "Valor no válido en la configuración: $nombre=$($cfg[$nombre]) (se admite $($admitidos -join ', '))." }
+    if ($admitidos -cnotcontains $cfg[$nombre]) { throw "Valor no válido en la configuración: $nombre=$(Enmascarar-Claves $cfg[$nombre]) (se admite $($admitidos -join ', '))." }
     $cfg[$nombre]
 }
 
@@ -90,7 +95,7 @@ function Entero-Positivo([hashtable]$cfg, [string]$nombre, [long]$maximo = 21474
     if (-not $cfg.ContainsKey($nombre)) { throw "Falta $nombre en la configuración." }
     $v = $cfg[$nombre]
     if ($v -cnotmatch '^[0-9]{1,10}\z' -or [long]$v -lt 1 -or [long]$v -gt $maximo) {
-        throw "Valor no válido en la configuración: $nombre=$v (se admite un número entero entre 1 y $maximo)."
+        throw "Valor no válido en la configuración: $nombre=$(Enmascarar-Claves $v) (se admite un número entero entre 1 y $maximo)."
     }
     [int]$v
 }
@@ -173,11 +178,10 @@ function Primera-Linea([string]$s) {
     $t.Trim([char[]]" `t")
 }
 
-# Enmascara cada clave citada como DetalleDelProveedor: sk- sin una letra ni un dígito ASCII antes, seguido de al menos
-# 4 caracteres de [A-Za-z0-9_*.-], queda sk-***.
+# Como DetalleDelProveedor: la primera línea, con cada clave enmascarada (Enmascarar-Claves) y cortada.
 function Detalle-DelProveedor($mensaje) {
     if (-not ($mensaje -is [string]) -or $mensaje.Trim([char[]]" `t`r`n") -eq '') { return '' }
-    $linea = (Primera-Linea $mensaje) -creplace '(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}', 'sk-***'
+    $linea = Enmascarar-Claves (Primera-Linea $mensaje)
     if ($linea.Length -gt 160) { $linea = $linea.Substring(0, 159).TrimEnd([char[]]" `t") + [char]0x2026 }
     $linea
 }

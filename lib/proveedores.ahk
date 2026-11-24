@@ -200,18 +200,21 @@ class OpenAI {
 MalFormada(proveedor, motivo) => Error("La respuesta de " proveedor " llegó mal formada (" motivo "); el texto quedó como estaba.")
 
 ; Un texto del proveedor (el mensaje de error, status o incomplete_details.reason) tal como entra en el aviso, que es un
-; tooltip: su primera línea, con cada clave que cite enmascarada, cortada a DETALLE_MAXIMO caracteres. Un valor que no
-; es un string no se muestra.
-; Una clave es una tira que empieza con sk-, sin una letra ni un dígito ASCII antes, y sigue con al menos 4 caracteres
-; de [A-Za-z0-9_*.-] (el * y el . son las formas en que un proveedor muestra una clave enmascarada): queda sk-***. Una
-; palabra como task-update no cambia. Es una segunda defensa: con 401 y 403 el aviso no lleva el texto (ClaveRechazada).
+; tooltip: su primera línea, con cada clave que cite enmascarada (EnmascararClaves), cortada a DETALLE_MAXIMO
+; caracteres. Un valor que no es un string no se muestra. Es una segunda defensa: con 401 y 403 el aviso no lleva el
+; texto (ClaveRechazada).
 DetalleDelProveedor(mensaje) {
     static DETALLE_MAXIMO := 160
     if !(mensaje is String) || Trim(mensaje, " `t`r`n") = ""
         return ""
-    linea := RegExReplace(PrimeraLinea(mensaje), "(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}", "sk-***")
+    linea := EnmascararClaves(PrimeraLinea(mensaje))
     return StrLen(linea) > DETALLE_MAXIMO ? RTrim(SubStr(linea, 1, DETALLE_MAXIMO - 1)) "…" : linea
 }
+
+; Cambia por sk-*** cada clave que aparezca en texto, antes de que entre en un aviso. Una clave es una tira que empieza
+; con sk-, sin una letra ni un dígito ASCII antes, y sigue con al menos 4 caracteres de [A-Za-z0-9_*.-] (el * y el .
+; son las formas en que un proveedor muestra una clave enmascarada). Una palabra como task-update no cambia.
+EnmascararClaves(texto) => RegExReplace(texto, "(?<![A-Za-z0-9])sk-[A-Za-z0-9_*.-]{4,}", "sk-***")
 
 ; Con una clave rechazada (401) o sin permiso (403) el aviso no lleva el mensaje del proveedor, que puede citar parte de
 ; la clave: queda solo el motivo de MotivoHttp.
