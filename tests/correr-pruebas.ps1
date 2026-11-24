@@ -61,10 +61,15 @@ function Aleatorio() {
     -join ($b | ForEach-Object { $_.ToString('x2') })
 }
 
-function Nuevo-Centinela([string]$forma) {
-    switch ($forma) {
-        'anthropic' { 'sk-ant-agm-sentinel-' + (Aleatorio) }
-        'openai' { 'sk-agm-sentinel-' + (Aleatorio) }
+# $forma es anthropic, openai, uno de los comienzos que nombran el tipo de clave (sk-ant-, sk-proj-, sk-svcacct-,
+# sk-admin-, sk-or-) o cualquier otra cosa para un valor sin forma de clave. Con -ConSk el cuerpo lleva un sk- suelto,
+# como el que aparece por azar en una clave real.
+function Nuevo-Centinela([string]$forma, [switch]$ConSk) {
+    $resto = $(if ($ConSk) { 'agm-sk-sentinel-' } else { 'agm-sentinel-' }) + (Aleatorio)
+    switch -CaseSensitive -Regex ($forma) {
+        '^anthropic$' { 'sk-ant-' + $resto }
+        '^openai$' { 'sk-' + $resto }
+        '^sk-(?:ant|proj|svcacct|admin|or)-$' { $forma + $resto }
         default { 'agm-sentinel-clave-' + (Aleatorio) }
     }
 }
@@ -101,7 +106,7 @@ function Sin-Claves($objeto, [string[]]$quitar) {
 
 # Forma de los valores de TRANSFORMS_API_KEY que escriben las pruebas: uno o más centinelas de Nuevo-Centinela, pegados
 # o separados por espacios y saltos de línea.
-$formaCentinelas = '^(?:(?:sk-ant-agm-sentinel-|sk-agm-sentinel-|agm-sentinel-clave-)[0-9a-f]{32}\s*)+\z'
+$formaCentinelas = '^(?:(?:sk-(?:ant-|proj-|svcacct-|admin-|or-)?agm-(?:sk-)?sentinel-|agm-sentinel-clave-)[0-9a-f]{32}\s*)+\z'
 function Es-Centinela([string]$valor) { $valor -cmatch $formaCentinelas }
 
 $marcaLocal = '; config.local.ini de tests\correr-pruebas.ps1: se borra al terminar la corrida o al empezar la siguiente.'
@@ -953,8 +958,20 @@ try {
         } finally { $respuestaDePrueba.Json = $null; Poner-Clave $claveA; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }
 
-    # Con -ArchivoClave el archivo lleva solo el comienzo que define a cada proveedor (sk-ant-, sk-) o un texto sin
-    # forma de clave: alcanza para la regla y no se guarda en disco nada parecido a una clave.
+    # Dos claves pegadas sin separación: cada comienzo que nombra el tipo de clave va como segunda clave y, cuando la
+    # primera sería entonces de un proveedor, también en el orden inverso. Provider es el de la primera clave.
+    $clavesPegadas = @(@{ Que = 'clave de OpenAI seguida sin separación de una de Anthropic'; Provider = 'openai'; Registro = $claveO + $claveA; Archivo = 'sk-xsk-ant-x' })
+    foreach ($comienzo in 'sk-proj-', 'sk-svcacct-', 'sk-admin-') {
+        $otra = Nuevo-Centinela $comienzo
+        $clavesPegadas += @{ Que = "clave de Anthropic seguida sin separación de una $comienzo"; Provider = 'anthropic'; Registro = $claveA + $otra; Archivo = "sk-ant-x${comienzo}x" }
+        $clavesPegadas += @{ Que = "clave $comienzo seguida sin separación de una de Anthropic"; Provider = 'openai'; Registro = $otra + $claveA; Archivo = "${comienzo}xsk-ant-x" }
+    }
+    $otra = Nuevo-Centinela 'sk-or-'
+    $clavesPegadas += @{ Que = 'clave de Anthropic seguida sin separación de una sk-or-'; Provider = 'anthropic'; Registro = $claveA + $otra; Archivo = 'sk-ant-xsk-or-x' }
+    $clavesPegadas += @{ Que = 'clave de OpenAI seguida sin separación de una sk-or-'; Provider = 'openai'; Registro = $claveO + $otra; Archivo = 'sk-xsk-or-x' }
+
+    # Con -ArchivoClave el archivo lleva solo los comienzos que definen a cada proveedor (sk-ant-, sk-) o a una segunda
+    # clave, o un texto sin forma de clave: alcanza para la regla y no se guarda en disco nada parecido a una clave.
     Prueba 'probar.ps1: guarda de proveedor, sin envíos con la clave del registro ni con -ArchivoClave' {
         $archivo = Join-Path $temporal 'clave.txt'
         $casosGuarda = @(
@@ -962,10 +979,8 @@ try {
             @{ Que = 'clave de OpenAI con provider=anthropic'; Provider = 'anthropic'; Registro = $claveO; Archivo = 'sk-' },
             @{ Que = 'clave de forma desconocida'; Provider = 'anthropic'; Registro = (Nuevo-Centinela 'desconocida'); Archivo = 'sin-forma-de-clave' },
             @{ Que = 'clave de Anthropic, un espacio y una de OpenAI'; Provider = 'anthropic'; Registro = "$claveA $claveO"; Archivo = 'sk-ant-x sk-x' },
-            @{ Que = 'clave de OpenAI, un salto de línea y una de Anthropic'; Provider = 'openai'; Registro = "$claveO`n$claveA"; Archivo = "sk-x`nsk-ant-x" },
-            @{ Que = 'clave de Anthropic seguida sin separación de una de OpenAI'; Provider = 'anthropic'; Registro = "$claveA$claveO"; Archivo = 'sk-ant-xsk-x' },
-            @{ Que = 'clave de OpenAI seguida sin separación de una de Anthropic'; Provider = 'openai'; Registro = "$claveO$claveA"; Archivo = 'sk-xsk-ant-x' }
-        )
+            @{ Que = 'clave de OpenAI, un salto de línea y una de Anthropic'; Provider = 'openai'; Registro = "$claveO`n$claveA"; Archivo = "sk-x`nsk-ant-x" }
+        ) + $clavesPegadas
         try {
             foreach ($c in $casosGuarda) {
                 Escribir-LocalDelCheckout "[general]`r`nprovider=$($c.Provider)`r`nmodel=modelo-prueba`r`n"
@@ -981,6 +996,31 @@ try {
                 Igual 0 $capturasDePrueba.Count "envíos con $($c.Que) de -ArchivoClave"
                 Afirmar $fallo "probar.ps1 no falló con $($c.Que) de -ArchivoClave"
                 if ($c.Provider -eq 'openai') { Afirmar ($fallo -match 'Anthropic' -and $fallo -match 'OpenAI') "el motivo no nombra a los dos proveedores: $fallo" }
+            }
+        } finally { Poner-Clave $claveA; Remove-Item $rutaLocal, $archivo -ErrorAction SilentlyContinue }
+    }
+
+    # Un sk- suelto en el cuerpo de una clave aparece por azar: no es una segunda clave.
+    Prueba 'probar.ps1: una clave con sk- en el cuerpo es de su proveedor y se envía, del registro y con -ArchivoClave' {
+        $archivo = Join-Path $temporal 'clave.txt'
+        $casosSk = @(
+            @{ Provider = 'openai'; Local = "[general]`r`nprovider=openai`r`nmodel=gpt-prueba`r`neffort=low`r`n"; Archivo = 'sk-abcsk-def' },
+            @{ Provider = 'anthropic'; Local = $null; Archivo = 'sk-ant-api03-absk-cd_sk-' })
+        try {
+            foreach ($c in $casosSk) {
+                if ($c.Local) { Escribir-LocalDelCheckout $c.Local } else { Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+                $registro = Nuevo-Centinela $c.Provider -ConSk
+                Poner-Clave $registro
+                [IO.File]::WriteAllText($archivo, $c.Archivo, (New-Object Text.UTF8Encoding $false))
+                foreach ($origen in @(@('del registro', $registro, @{}), @('de -ArchivoClave', $c.Archivo, @{ ArchivoClave = $archivo }))) {
+                    $extra = $origen[2]
+                    $capturasDePrueba.Clear()
+                    & $probar -Solo pulir-espanol -Casos $casosCorto @extra | Out-Null
+                    Igual 1 $capturasDePrueba.Count "envíos con la clave de $($c.Provider) $($origen[0])"
+                    $hash = Sha256 $origen[1]
+                    if ($c.Provider -eq 'openai') { Igual "Bearer sha256:$hash" $capturasDePrueba[0].Encabezados['Authorization'] "Authorization con la clave $($origen[0])" }
+                    else { Igual "sha256:$hash" $capturasDePrueba[0].Encabezados['x-api-key'] "x-api-key con la clave $($origen[0])" }
+                }
             }
         } finally { Poner-Clave $claveA; Remove-Item $rutaLocal, $archivo -ErrorAction SilentlyContinue }
     }
@@ -1230,9 +1270,10 @@ try {
                 @('clave de forma desconocida con provider=anthropic', (Nuevo-Centinela 'desconocida'), '^+!{F9}', $false),
                 @('clave de Anthropic, un espacio y una de OpenAI con provider=anthropic', "$claveA $claveO", '^+!{F9}', $false),
                 @('clave de OpenAI, un espacio y una de Anthropic con provider=openai', "$claveO $claveA", '^!e', $false),
-                @('clave de Anthropic y un salto de línea al final con provider=anthropic', "$claveA`n", '^+!{F9}', $false),
-                @('clave de Anthropic seguida sin separación de una de OpenAI con provider=anthropic', "$claveA$claveO", '^+!{F9}', $false),
-                @('clave de OpenAI seguida sin separación de una de Anthropic con provider=openai', "$claveO$claveA", '^!e', $false))
+                @('clave de Anthropic y un salto de línea al final con provider=anthropic', "$claveA`n", '^+!{F9}', $false))
+            foreach ($c in $clavesPegadas) {
+                $casos += , @("$($c.Que) con provider=$($c.Provider)", $c.Registro, $(if ($c.Provider -eq 'openai') { '^!e' } else { '^+!{F9}' }), $false)
+            }
             foreach ($c in $casos) {
                 Poner-Clave $c[1]
                 $res = Disparar $p $c[2] 'atajo' 1500
@@ -1251,6 +1292,29 @@ try {
                 } else {
                     Afirmar (@($res.avisos | Where-Object { $_ -match 'sk-ant-' -and $_ -match 'TRANSFORMS_API_KEY' }).Count) "no apareció el aviso de clave desconocida con $($c[0]) (avisos: $($res.avisos -join ' / '))"
                 }
+            }
+        } finally { Poner-Clave $claveA; Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
+    }
+
+    # Un sk- suelto en el cuerpo de una clave aparece por azar: no es una segunda clave.
+    Prueba 'atajo: una clave con sk- en el cuerpo es de su proveedor y se envía una vez' {
+        Escribir-LocalDelCheckout $localOpenAI
+        Limpiar-Log
+        $p = Arrancar-Transforms $envoltorio
+        try {
+            foreach ($c in @(@('openai', '^!e', (Respuesta-OpenAI)), @('anthropic', '^+!{F9}', (Respuesta-Anthropic)))) {
+                $clave = Nuevo-Centinela $c[0] -ConSk
+                Poner-Clave $clave
+                Poner-Respuesta 200 $c[2]
+                $antes = @(Envios).Count
+                $res = Disparar $p $c[1]
+                $nuevos = @(Envios)
+                Igual 1 ($nuevos.Count - $antes) "envíos con la clave de $($c[0]) (avisos: $($res.avisos -join ' / '))"
+                Afirmar-Pegado $res 'RESULTADO DE PRUEBA' "clave de $($c[0])"
+                $hash = Sha256 $clave
+                $esperado = $(if ($c[0] -eq 'openai') { @('Authorization', "Bearer sha256:$hash") } else { @('x-api-key', "sha256:$hash") })
+                $deClave = foreach ($e in $nuevos[-1].encabezados) { if ($e[0] -eq 'x-api-key' -or $e[0] -eq 'Authorization') { "$($e[0]): $($e[1])" } }
+                Igual "$($esperado[0]): $($esperado[1])" ($deClave -join ' | ') "encabezado de la clave de $($c[0])"
             }
         } finally { Poner-Clave $claveA; Parar $p; Remove-Item $rutaLocal -ErrorAction SilentlyContinue }
     }

@@ -84,10 +84,11 @@ function Entero-Positivo([hashtable]$cfg, [string]$nombre, [long]$maximo = 21474
 
 # Regla del comienzo de la clave, la misma que ProveedorDeClave de lib\proveedores.ahk: sk-ant- es de Anthropic; si no,
 # sk- es de OpenAI, salvo sk-or-, que es de OpenRouter. Devuelve el valor de provider, o $null si no es de ninguno.
-# Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos, en la que el
-# comienzo de una clave (sk-) no vuelve a aparecer después del primer carácter.
+# Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos, en la que no
+# aparece después del primer carácter un comienzo que nombra el tipo de clave (sk-ant-, sk-proj-, sk-svcacct-, sk-admin-,
+# sk-or-). Un sk- suelto no cuenta: una clave de OpenAI de la forma vieja no se distingue cuando viene segunda.
 function Proveedor-DeClave([string]$c) {
-    if ($c -cnotmatch '^[A-Za-z0-9_-]+\z' -or $c.IndexOf('sk-', 1, [StringComparison]::Ordinal) -ge 0) { return $null }
+    if ($c -cnotmatch '^[A-Za-z0-9_-]+\z' -or $c -cmatch '^.+sk-(?:ant|proj|svcacct|admin|or)-') { return $null }
     if ($c.StartsWith('sk-ant-', [StringComparison]::Ordinal)) { return 'anthropic' }
     if ($c.StartsWith('sk-', [StringComparison]::Ordinal) -and -not $c.StartsWith('sk-or-', [StringComparison]::Ordinal)) { return 'openai' }
     $null

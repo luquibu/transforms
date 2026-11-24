@@ -9,10 +9,13 @@
 ; Ninguno de los dos documenta con qué empiezan sus claves: es la convención observada.
 ; Primero, el valor entero tiene que ser una sola tira de letras ASCII, dígitos, guiones y guiones bajos: un
 ; valor con cualquier otro carácter (dos claves separadas por un espacio, un salto de línea) no es de ningún proveedor y
-; no se envía, porque viajaría entero en el encabezado. Tampoco un valor en el que el comienzo de una clave (sk-)
-; vuelve a aparecer después del primer carácter: son dos claves pegadas, que también viajarían enteras.
+; no se envía, porque viajaría entero en el encabezado. Tampoco un valor en el que, después del primer carácter,
+; aparece un comienzo que nombra el tipo de clave (sk-ant-, sk-proj-, sk-svcacct-, sk-admin-, sk-or-): son dos claves
+; pegadas, que también viajarían enteras. Un sk- suelto dentro del valor no cuenta, porque aparece por azar en el cuerpo
+; de una clave; por eso una clave de OpenAI de la forma vieja, sin nada después de sk-, no se distingue cuando viene
+; segunda.
 ProveedorDeClave(clave) {
-    if !RegExMatch(clave, "^[A-Za-z0-9_-]+\z") || InStr(clave, "sk-", true, 2)
+    if !RegExMatch(clave, "^[A-Za-z0-9_-]+\z") || RegExMatch(clave, "sk-(?:ant|proj|svcacct|admin|or)-", , 2)
         return ""
     if SubStr(clave, 1, 7) == "sk-ant-"
         return Anthropic
