@@ -2280,7 +2280,9 @@ try {
 
     # Con un archivo seleccionado, como en el Explorador, la copia deja en el portapapeles una lista de archivos
     # (CF_HDROP), sola o con texto al lado: no es una selección de texto. El conductor la deja en lugar de copiar el
-    # Edit, en la primera copia y en cualquier otra, con un archivo de la carpeta temporal de la prueba.
+    # Edit, con un archivo de la carpeta temporal de la prueba: en los dos primeros casos en todas las copias, así que
+    # transforms la rechaza en la primera; en el último solo en la segunda copia, antes de pegar, donde la selección
+    # que pasó a ser de archivos es una selección que cambió aunque el texto al lado sea el mismo.
     Prueba 'atajo: una lista de archivos en el portapapeles, sola o con texto, no es una selección de texto' {
         $archivo = Join-Path $temporal ('archivo-copiado-' + (Aleatorio) + '.txt')
         [IO.File]::WriteAllText($archivo, 'contenido de prueba', (New-Object Text.UTF8Encoding $false))
@@ -2302,6 +2304,15 @@ try {
                     Igual 'No hay texto seleccionado.' (@($res.avisos) -join ' / ') "avisos con $que"
                 } catch { $fallas.Add($_.Exception.Message) }
             }
+            $que = 'lista de archivos con texto en la segunda copia'
+            try {
+                $antes = @(Envios).Count
+                $res = Disparar $p '^!e' 'atajo' 2500 '' @{ archivoEnSegunda = $archivo; conTexto = 1; portapapelesEsperado = 'RESULTADO DE PRUEBA' }
+                Igual 1 (@(Envios).Count - $antes) "envíos con $que (avisos: $($res.avisos -join ' / '))"
+                Igual $textoAtajo $res.textoFinal "$que, texto de la ventana"
+                Igual 1 $res.portapapelesEsperado "$que, portapapeles con el resultado"
+                Afirmar-Aviso $res 'Cambiaste la selección: el resultado quedó en el portapapeles.' $que
+            } catch { $fallas.Add($_.Exception.Message) }
         } finally { Cerrar-Transforms $p }
         Afirmar ($fallas.Count -eq 0) ($fallas -join ' || ')
     }

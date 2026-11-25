@@ -46,6 +46,8 @@
 ;   archivoCopiado        el Edit no copia con Ctrl+C: deja en el portapapeles una lista de archivos (CF_HDROP) con
 ;                         ese archivo, como el Explorador con un archivo seleccionado; con conTexto, también el texto
 ;                         seleccionado (CF_UNICODETEXT) al lado.
+;   archivoEnSegunda      como archivoCopiado, pero solo en el segundo Ctrl+C (la segunda copia de transforms, antes
+;                         de pegar): el primero copia el texto del Edit como siempre.
 ;   escPropio             al final pulsa Esc y el resultado dice si llegó a la ventana del conductor (escRecibido, 1 o
 ;                         0): no llega si transforms sigue atendiendo Esc.
 
@@ -76,7 +78,7 @@ ExitApp(0)
 Ventana() {
     g := Gui("+AlwaysOnTop", "Prueba de transforms")
     campo := g.AddEdit("w500", plan["texto"])
-    estado := {esc: false, copias: 0, escEnviado: false, otraActiva: false}
+    estado := {esc: false, copias: 0, escEnviado: false, otraActiva: false, copiasArchivo: 0}
     g.OnEvent("Escape", (*) => estado.esc := true)
     if plan["accion"] = "ventanaEnSegundaCopia" {
         otra := Gui("+AlwaysOnTop", "Otra ventana de la prueba de transforms")
@@ -86,6 +88,8 @@ Ventana() {
         OnMessage(0x100, CopiaLenta)  ; WM_KEYDOWN
     if plan.Has("archivoCopiado")
         OnMessage(0x100, CopiaArchivos)  ; WM_KEYDOWN
+    if plan.Has("archivoEnSegunda")
+        OnMessage(0x100, ArchivosEnSegunda)  ; WM_KEYDOWN
     g.Show()
     WinActivate("ahk_id " g.Hwnd)
     resultado["activa"] := WinWaitActive("ahk_id " g.Hwnd, , 3) ? 1 : 0
@@ -216,6 +220,17 @@ Ventana() {
             return
         texto := plan.Get("conTexto", 0) ? EditGetSelectedText(campo) : ""
         SetTimer(() => PonerArchivos(g.Hwnd, plan["archivoCopiado"], texto), -50)
+        return 0
+    }
+
+    ArchivosEnSegunda(wParam, lParam, msg, hwnd) {
+        if hwnd != campo.Hwnd || wParam != 0x43 || DllCall("GetKeyState", "Int", 0x11, "Short") >= 0
+            return
+        estado.copiasArchivo += 1
+        if estado.copiasArchivo != 2
+            return
+        texto := plan.Get("conTexto", 0) ? EditGetSelectedText(campo) : ""
+        SetTimer(() => PonerArchivos(g.Hwnd, plan["archivoEnSegunda"], texto), -50)
         return 0
     }
 
